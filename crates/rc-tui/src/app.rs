@@ -18,7 +18,7 @@ use crossterm::execute;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use rc_core::{AgentMode, Artifact, AskResponse, ToolCall, ToolResultBody, Turn};
-use rc_rt::{AgentEvent, EventStream, Runtime, UserAction};
+use rc_rt::{AgentEvent, EventStream, PeerStatus, RuntimeApi, UserAction};
 use serde_json::Value;
 
 use crate::complete::{self, Completion};
@@ -63,7 +63,7 @@ struct LiveToolBlock {
 }
 
 pub(crate) struct App {
-    runtime: Runtime,
+    runtime: Box<dyn RuntimeApi>,
     stream: EventStream,
     view: ViewState,
     /// The session cwd, used to resolve `@file` completions (M4c).
@@ -88,27 +88,43 @@ pub(crate) struct App {
     /// Esc with a queued prompt waits for the current parallel tool batch to
     /// finish, then cancels the turn so the runtime starts that prompt.
     send_queued_after_tool: bool,
+    /// Collaborative-session connection/role status, if any. `None` for an
+    /// ordinary local run; also used to disable session switching while shared.
+    collab_peer: Option<PeerStatus>,
+    /// Models advertised by the provider (fetched once by the host at startup),
+    /// used to populate the `/model` selector.
+    available_models: Vec<String>,
 }
 
 impl App {
-    pub(crate) fn new(
-        runtime: Runtime,
-        model_name: String,
-        cwd: PathBuf,
-        history: Vec<Turn>,
-    ) -> Self {
+    pub(crate) fn new(runtime: Box<dyn RuntimeApi>, init: crate::SessionInit) -> Self {
+        let crate::SessionInit {
+            model_name,
+            cwd,
+            initial_mode,
+            history,
+            mouse,
+            available_models,
+            initial_peer,
+        } = init;
         let stream = runtime.subscribe();
         let mut view = ViewState::new(model_name);
         restore_history(&mut view, &history);
         // The welcome card is rendered from `cwd` (and the model name) when the
         // transcript is empty — no transcript lines pushed here.
         view.cwd = cwd.display().to_string();
+        // The mode the host resolved — a resumed session's own mode, or the
+        // configured default. Set before the first draw so the status bar agrees
+        // with the engine from frame one instead of claiming "default" until
+        // something happens to change it.
+        view.mode = initial_mode;
+        view.mouse_capture = mouse;
         // Recall persisted prompt history so Alt+↑/↓ reaches prior sessions,
         // not just this one. Best-effort: no file yet → empty, never blocks.
         if let Some(p) = sc_history_path() {
             view.prompt_history = load_history(&p);
         }
-        Self {
+        let mut app = Self {
             runtime,
             stream,
             view,
@@ -119,7 +135,51 @@ impl App {
             pending_submit: None,
             queued_prompts: VecDeque::new(),
             send_queued_after_tool: false,
+            collab_peer: None,
+            available_models,
+        };
+        // Show a share handle / join banner from the first frame. Emitting this
+        // as an event is too early — the broadcast has no subscriber until
+        // `subscribe()` above — so it is seeded directly instead.
+        if let Some(peer) = initial_peer {
+            app.show_peer(peer);
         }
+        app
+    }
+
+    /// Show a collaboration status: a transcript banner (only when it changes)
+    /// plus the stored `collab_peer` used to gate session switching.
+    fn show_peer(&mut self, status: PeerStatus) {
+        if self.collab_peer.as_ref() == Some(&status) {
+            return;
+        }
+        let p = theme::palette();
+        let (heading, body): (&str, Vec<String>) = match status.role.as_str() {
+            "host" => (
+                "session shared",
+                vec![
+                    format!("  join address: {}", status.detail),
+                    "  on the other machine: /session → Connect to an address, paste this"
+                        .to_string(),
+                ],
+            ),
+            "client" => (
+                "session joined",
+                vec![format!("  connected to {}", status.detail)],
+            ),
+            "leader" | "follower" => (
+                "failover",
+                vec![format!("  {} · {}", status.role, status.detail)],
+            ),
+            other => ("peer", vec![format!("  {other} · {}", status.detail)]),
+        };
+        self.view
+            .transcript
+            .push(Line::styled(heading.to_string(), p.accent()));
+        for line in body {
+            self.view.transcript.push(Line::styled(line, p.chrome()));
+        }
+        self.collab_peer = Some(status);
     }
 }
 
@@ -128,23 +188,13 @@ impl App {
 /// [`crate::menu::Outcome`]).
 pub(crate) fn run(
     terminal: &mut Term,
-    runtime: Runtime,
-    model_name: String,
-    cwd: PathBuf,
-    initial_mode: AgentMode,
-    history: Vec<Turn>,
-    mouse: bool,
+    runtime: Box<dyn RuntimeApi>,
+    init: crate::SessionInit,
 ) -> anyhow::Result<Option<crate::menu::Outcome>> {
-    let mut app = App::new(runtime, model_name, cwd, history);
+    let mut app = App::new(runtime, init);
     // The host already emitted the capture sequence (or didn't); this keeps
     // the flag, the hint and Ctrl+O agreeing with the terminal's actual state.
-    app.view.mouse_capture = mouse;
     app.view.location = describe_location(&app.cwd);
-    // The mode the host resolved — a resumed session's own mode, or the
-    // configured default. Set before the first draw so the status bar agrees
-    // with the engine from frame one instead of claiming "default" until
-    // something happens to change it.
-    app.view.mode = initial_mode;
     let mut redraw = true;
     loop {
         let stream_changed = app.drain_events();
@@ -233,16 +283,23 @@ impl App {
     }
 
     fn apply(&mut self, ev: AgentEvent) {
-        // A queued prompt belongs in transcript/history at its real turn
-        // boundary, not when Tab is pressed in the middle of the prior answer.
-        if matches!(&ev, AgentEvent::Ready) && !self.view.busy {
-            if let Some(prompt) = self.queued_prompts.pop_front() {
-                self.record_prompt(&prompt);
-                self.begin_turn_display();
-                self.view.queued_messages = self.queued_prompts.len();
-                self.send_queued_after_tool = false;
-                self.view.queued_after_tool = false;
-            }
+        // A queued prompt reaches its real turn boundary at `Ready`; just update
+        // the queue counters here — the prompt line itself is rendered from the
+        // `UserPrompt` echo below, so it appears exactly once.
+        if matches!(&ev, AgentEvent::Ready)
+            && !self.view.busy
+            && self.queued_prompts.pop_front().is_some()
+        {
+            self.view.queued_messages = self.queued_prompts.len();
+            self.send_queued_after_tool = false;
+            self.view.queued_after_tool = false;
+        }
+
+        // The prompt echo is rendered from the event stream rather than
+        // optimistically at the submit site: a shared session must render local
+        // and remote prompts identically, exactly once, on every participant.
+        if let AgentEvent::UserPrompt { content, .. } = &ev {
+            self.record_prompt(content);
         }
 
         let mut cancel_after_tool = false;
@@ -419,6 +476,9 @@ impl App {
                 v.context_tokens = None;
                 v.context_tokens_estimated = false;
             }
+            // Rendered in the pre-match block above (needs `&mut self` methods).
+            AgentEvent::UserPrompt { .. } => {}
+            AgentEvent::Peer(status) => self.show_peer(status),
             AgentEvent::Ready => {
                 v.busy = true;
                 // Mark the turn clock if submit didn't already (it sets it
@@ -473,6 +533,7 @@ impl App {
                 KeyCode::Esc => {
                     menu.editing = None;
                     menu.editing_api_key = false;
+                    menu.editing_connect = false;
                     menu.status = None;
                 }
                 KeyCode::Backspace => {
@@ -513,7 +574,21 @@ impl App {
             KeyCode::Char('r') => menu.refresh(&sessions_dir, &cwd),
             // Only reachable outside the editor (the editing branch returns
             // above), so this can't swallow a `d` typed into a model name.
-            KeyCode::Char('d') => menu.remove_current_model(&cwd),
+            KeyCode::Char('d') => {
+                if menu.page == crate::menu::MenuPage::Session {
+                    menu.remove_current_peer();
+                } else {
+                    menu.remove_current_model(&cwd);
+                }
+            }
+            // `a` adds a machine on the `/session` page; `c` connects straight
+            // to a typed address.
+            KeyCode::Char('a') if menu.page == crate::menu::MenuPage::Session => {
+                menu.begin_add_peer();
+            }
+            KeyCode::Char('c') if menu.page == crate::menu::MenuPage::Session => {
+                menu.begin_connect_input();
+            }
             KeyCode::Char('q') => self.view.menu_overlay = None,
             KeyCode::Enter => {
                 self.activate_menu_row();
@@ -542,6 +617,19 @@ impl App {
             // new session/directory and runs a fresh TUI over it.
             crate::menu::Row::Session(path) => self.leave_with(crate::menu::Outcome::Resume(path)),
             crate::menu::Row::NewSession(dir) => self.leave_with(crate::menu::Outcome::NewIn(dir)),
+            // `/model` selector: choosing a model rebuilds the client against
+            // it, which only the host can do.
+            crate::menu::Row::Model(name) => self.leave_with(crate::menu::Outcome::SetModel(name)),
+            // `/session` selector.
+            crate::menu::Row::Share => self.leave_with(crate::menu::Outcome::Share { bind: None }),
+            crate::menu::Row::Peer(i) => {
+                if let Some(peer) = menu.peers.get(i).cloned() {
+                    let (addr, token) = peer.connect_parts();
+                    self.leave_with(crate::menu::Outcome::Connect { addr, token });
+                }
+            }
+            crate::menu::Row::AddPeer => menu.begin_add_peer(),
+            crate::menu::Row::ConnectTo => menu.begin_connect_input(),
         }
     }
 
@@ -1365,7 +1453,8 @@ impl App {
         // just-sent prompt back if the turn is cancelled right away.
         self.view.last_submitted = Some(text.clone());
         self.view.last_cancel_at = None;
-        self.record_prompt(&text);
+        // The transcript line is rendered from the `UserPrompt` echo (once, on
+        // every participant); only the optimistic in-flight spinner is set here.
         self.begin_turn_display();
     }
 
@@ -1435,7 +1524,51 @@ impl App {
     fn run_slash(&mut self, action: SlashAction) {
         let p = theme::palette();
         match action {
+            SlashAction::Session(cmd) => match cmd {
+                SessionCommand::Menu => {
+                    let mut menu = crate::menu::MenuState::new(&sessions_dir_for_menu(), &self.cwd);
+                    menu.goto(crate::menu::MenuPage::Session);
+                    self.view.menu_overlay = Some(menu);
+                }
+                SessionCommand::Help => {
+                    self.push_info(
+                        "session sharing",
+                        &[
+                            "  /session                  open the share & connect menu".to_string(),
+                            "  /session share [addr]     share this session (host)".to_string(),
+                            "  /session connect <addr[#token]>   connect directly".to_string(),
+                            String::new(),
+                            "  In the menu, add machines to save them, then select one to connect;"
+                                .to_string(),
+                            "  the host shows a join address to paste on the other machine."
+                                .to_string(),
+                            "  Over Tailscale use the 100.x address; both machines need the same"
+                                .to_string(),
+                            "  SC_COLLAB_TOKEN (or include #token in the address).".to_string(),
+                        ],
+                    );
+                }
+                SessionCommand::Share(bind) => {
+                    self.leave_with(crate::menu::Outcome::Share { bind });
+                }
+                SessionCommand::Connect { addr, token } => {
+                    self.leave_with(crate::menu::Outcome::Connect { addr, token });
+                }
+            },
             SlashAction::Menu => {
+                // While sharing a session, switching sessions would tear down
+                // the shared identity that the peer is attached to.
+                if self
+                    .collab_peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.role != "solo")
+                {
+                    self.view.transcript.push(Line::styled(
+                        "· /menu is disabled while a session is shared".to_string(),
+                        theme::palette().chrome(),
+                    ));
+                    return;
+                }
                 self.view.menu_overlay = Some(crate::menu::MenuState::new(
                     &sessions_dir_for_menu(),
                     &self.cwd,
@@ -1566,11 +1699,34 @@ impl App {
                 ];
                 self.push_info("status", &lines);
             }
-            SlashAction::Model => {
-                self.view.transcript.push(Line::styled(
-                    format!("model: {}", self.view.model_name),
-                    p.chrome(),
-                ));
+            SlashAction::Model(None) => {
+                // Open the model selector as a modal page. Prefer the provider's
+                // advertised models; fall back to the saved roster when the
+                // startup fetch came back empty, and always include the active
+                // model so the list is never unusable.
+                let mut menu = crate::menu::MenuState::new(&sessions_dir_for_menu(), &self.cwd);
+                let mut models = if self.available_models.is_empty() {
+                    menu.settings.models.clone()
+                } else {
+                    self.available_models.clone()
+                };
+                if !self.view.model_name.is_empty()
+                    && !models.iter().any(|m| m == &self.view.model_name)
+                {
+                    models.insert(0, self.view.model_name.clone());
+                }
+                menu.goto(crate::menu::MenuPage::Models(models));
+                if let Some(idx) = menu.rows().iter().position(
+                    |r| matches!(r, crate::menu::Row::Model(n) if n == &self.view.model_name),
+                ) {
+                    menu.selected = idx;
+                }
+                self.view.menu_overlay = Some(menu);
+            }
+            // Switching the model rebuilds the HTTP client, which only the host
+            // can do — leave the TUI with the request, like `/menu` does.
+            SlashAction::Model(Some(name)) => {
+                self.leave_with(crate::menu::Outcome::SetModel(name));
             }
             SlashAction::SelectMode => self.toggle_mouse_capture(),
             SlashAction::Permissions => {
@@ -1738,6 +1894,54 @@ fn classify_slash(text: &str) -> Option<SlashAction> {
         let n = rest.parse::<usize>().ok()?;
         return (n > 0).then_some(SlashAction::Rewind { steps: n });
     }
+    if t == "/session" {
+        return Some(SlashAction::Session(SessionCommand::Menu));
+    }
+    if let Some(rest) = t.strip_prefix("/session ") {
+        let rest = rest.trim();
+        if rest.is_empty() || rest == "menu" {
+            return Some(SlashAction::Session(SessionCommand::Menu));
+        }
+        if rest == "help" {
+            return Some(SlashAction::Session(SessionCommand::Help));
+        }
+        if rest == "share" {
+            return Some(SlashAction::Session(SessionCommand::Share(None)));
+        }
+        if let Some(bind) = rest.strip_prefix("share ") {
+            let bind = bind.trim();
+            return Some(SlashAction::Session(SessionCommand::Share(
+                (!bind.is_empty()).then(|| bind.to_string()),
+            )));
+        }
+        if let Some(join) = rest.strip_prefix("connect ") {
+            let join = join.trim();
+            if !join.is_empty() {
+                // `addr` or `addr#token` — the `#token` form lets a joiner paste
+                // one string when the host printed it.
+                let (addr, token) = match join.split_once('#') {
+                    Some((a, tok)) => (a.trim().to_string(), Some(tok.trim().to_string())),
+                    None => (join.to_string(), None),
+                };
+                if !addr.is_empty() {
+                    return Some(SlashAction::Session(SessionCommand::Connect {
+                        addr,
+                        token,
+                    }));
+                }
+            }
+        }
+        return Some(SlashAction::Session(SessionCommand::Menu));
+    }
+    if t == "/model" {
+        return Some(SlashAction::Model(None));
+    }
+    if let Some(name) = t.strip_prefix("/model ") {
+        let name = name.trim();
+        return Some(SlashAction::Model(
+            (!name.is_empty()).then(|| name.to_string()),
+        ));
+    }
     match t {
         "/clear" | "/c" | "/new" => Some(SlashAction::Clear),
         "/menu" | "/m" => Some(SlashAction::Menu),
@@ -1745,7 +1949,7 @@ fn classify_slash(text: &str) -> Option<SlashAction> {
         "/context" => Some(SlashAction::Context),
         "/cost" | "/usage" => Some(SlashAction::Cost),
         "/status" | "/s" => Some(SlashAction::Status),
-        "/model" => Some(SlashAction::Model),
+        "/model" => Some(SlashAction::Model(None)),
         "/mode" => Some(SlashAction::CycleMode),
         "/permissions" | "/approval" => Some(SlashAction::Permissions),
         "/select" | "/mouse" => Some(SlashAction::SelectMode),
@@ -1873,7 +2077,8 @@ enum SlashAction {
     Cost,
     Context,
     Status,
-    Model,
+    /// `/model` — show the active model, or `/model <name>` to switch to it.
+    Model(Option<String>),
     Permissions,
     /// Toggle mouse capture so the terminal can select text (`/select`).
     SelectMode,
@@ -1887,6 +2092,22 @@ enum SlashAction {
     TerminalSetup,
     /// Submit a canned instruction to the model (prompt-expansion commands).
     Prompt(String),
+    /// Share the running session or join another machine's (`/session`).
+    Session(SessionCommand),
+}
+
+/// `/session` sub-commands: share this session, or connect to one shared by
+/// another machine.
+#[derive(Debug, Clone)]
+enum SessionCommand {
+    /// No sub-command: open the share/connect selector.
+    Menu,
+    /// Print the usage/help block.
+    Help,
+    /// Share this session. `Some(addr)` overrides the default listen address.
+    Share(Option<String>),
+    /// Join a shared session at `addr`, with an optional explicit token.
+    Connect { addr: String, token: Option<String> },
 }
 
 /// Two completions are "the same menu" if they're the same kind and would show
@@ -3240,6 +3461,7 @@ mod tests {
             Turn::User {
                 content: "earlier prompt".into(),
                 ts: std::time::SystemTime::UNIX_EPOCH,
+                author: None,
             },
             Turn::Assistant {
                 text: "earlier answer".into(),
@@ -3662,6 +3884,45 @@ mod tests {
         assert!(matches!(
             classify_slash("/loop focus on tests"),
             Some(SlashAction::Loop(Some(direction))) if direction == "focus on tests"
+        ));
+        assert!(matches!(
+            classify_slash("/session"),
+            Some(SlashAction::Session(SessionCommand::Menu))
+        ));
+        assert!(matches!(
+            classify_slash("/session help"),
+            Some(SlashAction::Session(SessionCommand::Help))
+        ));
+        assert!(matches!(
+            classify_slash("/session share"),
+            Some(SlashAction::Session(SessionCommand::Share(None)))
+        ));
+        assert!(matches!(
+            classify_slash("/session share 192.0.2.20:8790"),
+            Some(SlashAction::Session(SessionCommand::Share(Some(addr))))
+                if addr == "192.0.2.20:8790"
+        ));
+        assert!(matches!(
+            classify_slash("/session connect 192.0.2.20:8790#secret"),
+            Some(SlashAction::Session(SessionCommand::Connect { addr, token }))
+                if addr == "192.0.2.20:8790" && token.as_deref() == Some("secret")
+        ));
+        assert!(matches!(
+            classify_slash("/session connect 192.0.2.20:8790"),
+            Some(SlashAction::Session(SessionCommand::Connect { addr, token }))
+                if addr == "192.0.2.20:8790" && token.is_none()
+        ));
+        assert!(matches!(
+            classify_slash("/model"),
+            Some(SlashAction::Model(None))
+        ));
+        assert!(matches!(
+            classify_slash("/model gpt-4o"),
+            Some(SlashAction::Model(Some(name))) if name == "gpt-4o"
+        ));
+        assert!(matches!(
+            classify_slash("/model   gpt-4o  "),
+            Some(SlashAction::Model(Some(name))) if name == "gpt-4o"
         ));
         let loop_text = loop_prompt(Some("focus on tests"));
         assert!(loop_text.contains("active session goal"));

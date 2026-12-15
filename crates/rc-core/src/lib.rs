@@ -50,4 +50,4 @@ pub use state::{
     BgShell, ChangeJournal, ChangeRecord, SharedChangeJournal, SharedShellState, ShellState,
 };
 pub use tool::{Artifact, Concurrency, Tool, ToolCtx, ToolError, ToolOutcome};
-pub use turn::{AgentMode, NoteKind, Session, ToolCall, ToolResultBody, Turn};
+pub use turn::{AgentMode, Author, NoteKind, Session, ToolCall, ToolResultBody, Turn};

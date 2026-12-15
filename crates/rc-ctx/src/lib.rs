@@ -387,11 +387,16 @@ fn prepare_turns(turns: &[Turn], root: &Path, caps: Caps) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::with_capacity(turns.len());
     for turn in turns {
         match turn {
-            Turn::User { content, ts } => {
+            Turn::User {
+                content,
+                ts,
+                author,
+            } => {
                 let expanded = expand_mentions(content, root, caps.inline_file);
                 out.push(Turn::User {
                     content: Arc::from(expanded),
                     ts: *ts,
+                    author: author.clone(),
                 });
             }
             other => out.push(other.clone()),
@@ -571,6 +576,7 @@ mod tests {
         Turn::User {
             content: content.into(),
             ts: SystemTime::now(),
+            author: None,
         }
     }
 

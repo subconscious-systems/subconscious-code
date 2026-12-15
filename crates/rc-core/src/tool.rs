@@ -2,6 +2,7 @@
 
 use crate::state::{SharedChangeJournal, SharedReadRegistry, SharedShellState};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ impl ToolOutcome {
 /// deliberately separate from the model-facing result text: the TUI can render
 /// a full diff without paying to resend that diff to the model on every later
 /// request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Artifact {
     /// The exact before/after bytes of a text-file mutation. `None` means the
     /// file did not exist on that side (create/delete). `Write` and `Edit` are
@@ -66,9 +67,37 @@ pub enum Artifact {
     /// presentation concern rather than an orchestration concern.
     FileChange {
         path: PathBuf,
+        #[serde(with = "opt_base64", default)]
         before: Option<Arc<[u8]>>,
+        #[serde(with = "opt_base64", default)]
         after: Option<Arc<[u8]>>,
     },
+}
+
+/// Serde for optional binary payloads as base64 strings, so an `Artifact` can
+/// travel in a JSON event frame without exploding into a number array.
+mod opt_base64 {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(value: &Option<Arc<[u8]>>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => s.serialize_some(&STANDARD.encode(&**bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<[u8]>>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            Some(text) => STANDARD
+                .decode(text.as_bytes())
+                .map(|bytes| Some(Arc::from(bytes.as_slice())))
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

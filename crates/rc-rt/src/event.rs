@@ -7,7 +7,10 @@
 //! `Error`) and `ModeChanged` come from the driver/pump. Nothing here is
 //! emitted by rc-core directly — the runtime is the only producer.
 
-use rc_core::{AgentMode, Artifact, AskResponse, LoopOutcome, ToolCall, ToolResultBody, Usage};
+use rc_core::{
+    AgentMode, Artifact, AskResponse, Author, LoopOutcome, ToolCall, ToolResultBody, Usage,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -16,8 +19,26 @@ use tokio::sync::Notify;
 const EVENT_QUEUE_CAP: usize = 1_024;
 const STREAM_CHUNK_CAP: usize = 512 * 1024;
 
+/// Connection/role status of a collaborative session, surfaced to the host's
+/// status line. Emitted by the collab layer; ordinary local runs never send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    /// `"solo"`, `"host"`, or `"client"`.
+    pub role: String,
+    /// Whether the remote peer is currently connected.
+    pub connected: bool,
+    /// Short human-readable detail (node name, address, or a reason).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
 /// One observable agent event.
-#[derive(Debug, Clone)]
+///
+/// Adjacently tagged (`{"kind": "...", "value": ...}`) rather than internally
+/// tagged: serde cannot internally tag a newtype variant holding a bare string
+/// (e.g. `Text(String)`), which several variants here are.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum AgentEvent {
     /// Assistant text delta (streaming).
     Text(String),
@@ -50,6 +71,19 @@ pub enum AgentEvent {
     },
     /// The prompter got an answer (or the ask was cancelled → `Deny`).
     PermissionDecision { id: u64, response: AskResponse },
+    /// A prompt was accepted into the session, echoed exactly once so the local
+    /// host and every remote viewer render it identically (authorship included).
+    /// Emitted from the persistence funnel (`RuntimeSink::on_turn`) for a
+    /// `Turn::User`, before the model response begins.
+    UserPrompt {
+        content: Arc<str>,
+        #[serde(default)]
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<Author>,
+    },
+    /// Collaborative-session connection/role status. Structural: never coalesced.
+    Peer(PeerStatus),
     /// Top of a loop iteration.
     Iter { count: u32, max: u32 },
     /// A model request succeeded only after one or more wire-layer retries.

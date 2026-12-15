@@ -563,6 +563,7 @@ mod tests {
             Turn::User {
                 content: "hello".into(),
                 ts: UNIX_EPOCH + Duration::from_secs(1000),
+                author: None,
             },
             Turn::Assistant {
                 text: "hi there".into(),
@@ -818,6 +819,7 @@ mod tests {
             .append_turn(&Turn::User {
                 content: "hello".into(),
                 ts: std::time::SystemTime::now(),
+                author: None,
             })
             .unwrap();
 
@@ -852,6 +854,7 @@ mod tests {
             .append_turn(&Turn::User {
                 content: "after resume".into(),
                 ts: UNIX_EPOCH + Duration::from_secs(2000),
+                author: None,
             })
             .unwrap();
         drop(store);
@@ -1002,6 +1005,7 @@ mod tests {
             .append_turn(&Turn::User {
                 content: prompt.into(),
                 ts: UNIX_EPOCH + Duration::from_secs(1000),
+                author: None,
             })
             .unwrap();
         path

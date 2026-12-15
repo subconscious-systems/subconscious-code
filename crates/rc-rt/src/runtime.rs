@@ -8,22 +8,32 @@
 use rc_core::{AgentLoop, EventSink, Session};
 use rc_session::SessionStore;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::action::UserAction;
 use crate::driver::{driver_task, DriverCmd, DriverTask};
-use crate::event::{self, AgentEvent, EventReceiver, EventSender};
+use crate::event::{self, AgentEvent, EventSender};
 use crate::prompter::{PendingAsks, RuntimePrompter};
 use crate::pump::pump_task;
 use crate::sink::{RuntimeSink, SessionWriter};
 
+/// Fan-out capacity after the coalescing queue. The producer-side queue already
+/// bounds how much is buffered and coalesces deltas, so this is generous slack
+/// for slow viewers; a viewer that falls further behind gets `Lagged` and can
+/// resync from history.
+const EVENT_BROADCAST_CAP: usize = 1_024;
+
 pub struct Runtime {
-    events_rx: std::sync::Mutex<Option<EventReceiver>>,
+    /// Fan-out to every subscriber (local TUI + each remote viewer).
+    events_bcast: broadcast::Sender<AgentEvent>,
+    /// Producer-side bounded/coalescing queue; kept for `control()` notices.
     events_tx: EventSender,
     actions_tx: mpsc::Sender<UserAction>,
     driver: Option<JoinHandle<()>>,
     pump: Option<JoinHandle<()>>,
+    /// Drains the producer queue and republishes to `events_bcast`.
+    republisher: Option<JoinHandle<()>>,
 }
 
 /// Cloneable control plane for host watchdogs. It deliberately exposes no
@@ -33,6 +43,7 @@ pub struct Runtime {
 pub struct RuntimeControl {
     actions: mpsc::Sender<UserAction>,
     events: EventSender,
+    events_bcast: broadcast::Sender<AgentEvent>,
 }
 
 impl RuntimeControl {
@@ -42,6 +53,17 @@ impl RuntimeControl {
 
     pub fn notice(&self, message: impl Into<String>) {
         self.events.send(AgentEvent::Notice(message.into()));
+    }
+
+    /// Inject an event onto the runtime's stream (fanned out to every
+    /// subscriber). Used by the collab layer to publish `Peer` status.
+    pub fn emit(&self, event: AgentEvent) {
+        self.events.send(event);
+    }
+
+    /// A fresh subscription for a new viewer (e.g. one remote client).
+    pub fn subscribe(&self) -> EventStream {
+        EventStream::from_broadcast(self.events_bcast.subscribe())
     }
 }
 
@@ -57,10 +79,22 @@ impl Runtime {
         session: Session,
         store: Option<SessionStore>,
     ) -> Self {
-        // There is exactly one host consumer. Streaming deltas are coalesced
-        // into a bounded queue; terminal turn events are retained preferentially
-        // when a completely stalled UI forces compaction.
-        let (events_tx, events_rx) = event::channel();
+        // There is exactly one producer-side consumer: the republisher task
+        // below. Streaming deltas are coalesced into the bounded queue; terminal
+        // turn events are retained preferentially when a stalled producer forces
+        // compaction. The republisher then fans each event out to every
+        // subscriber over a broadcast channel, so the local TUI and any number
+        // of remote viewers each observe the same ordered stream.
+        let (events_tx, mut events_rx) = event::channel();
+        let (events_bcast, _) = broadcast::channel::<AgentEvent>(EVENT_BROADCAST_CAP);
+        let bcast_tx = events_bcast.clone();
+        let republisher = tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                // `send` errors only when there are no live subscribers; the
+                // queue's own coalescing already handled backpressure.
+                let _ = bcast_tx.send(event);
+            }
+        });
         let (actions_tx, actions_rx) = mpsc::channel::<UserAction>(64);
         let (driver_tx, driver_rx) = mpsc::channel::<DriverCmd>(16);
         let (feedback_tx, feedback_rx) = mpsc::channel(4);
@@ -94,32 +128,30 @@ impl Runtime {
         ));
 
         Self {
-            events_rx: std::sync::Mutex::new(Some(events_rx)),
+            events_bcast,
             events_tx,
             actions_tx,
             driver: Some(driver),
             pump: Some(pump),
+            republisher: Some(republisher),
         }
     }
 
-    /// Subscribe to the agent event stream. Call once; drain with sync
+    /// Subscribe to the agent event stream. May be called any number of times —
+    /// each call yields an independent view of the same ordered stream (the
+    /// local TUI is one; each remote viewer is another). Drain with sync
     /// [`EventStream::try_next`] (TUI) or async [`EventStream::recv`] (tests).
     pub fn subscribe(&self) -> EventStream {
-        let rx = self
-            .events_rx
-            .lock()
-            // The receiver is taken exactly once, so poisoning can only mean
-            // a prior `subscribe` panicked midway — the payload is intact.
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .expect("Runtime::subscribe may only be called once");
-        EventStream { rx }
+        EventStream {
+            rx: self.events_bcast.subscribe(),
+        }
     }
 
     pub fn control(&self) -> RuntimeControl {
         RuntimeControl {
             actions: self.actions_tx.clone(),
             events: self.events_tx.clone(),
+            events_bcast: self.events_bcast.clone(),
         }
     }
 
@@ -188,6 +220,9 @@ impl Drop for Runtime {
         if let Some(task) = self.driver.take() {
             task.abort();
         }
+        if let Some(task) = self.republisher.take() {
+            task.abort();
+        }
     }
 }
 
@@ -212,24 +247,38 @@ fn finish_or_abort(task: &mut Option<JoinHandle<()>>) {
     }
 }
 
-/// A handle onto the agent event stream. Wraps the single-consumer receiver so
-/// hosts that don't run a tokio runtime (the TUI) can drain it synchronously via
-/// [`EventStream::try_next`] without depending on tokio directly; async hosts
-/// (tests) use [`EventStream::recv`].
+/// A handle onto the agent event stream, backed by a broadcast subscriber.
+/// Hosts that don't run a tokio runtime (the TUI) drain it synchronously via
+/// [`EventStream::try_next`]; async hosts (tests) use [`EventStream::recv`].
 pub struct EventStream {
-    rx: EventReceiver,
+    rx: broadcast::Receiver<AgentEvent>,
 }
 
 impl EventStream {
+    /// Wrap a broadcast subscriber directly. Used by remote runtimes (e.g.
+    /// `rc-collab`) that own their own fan-out rather than a local `Runtime`.
+    pub fn from_broadcast(rx: broadcast::Receiver<AgentEvent>) -> Self {
+        Self { rx }
+    }
+
     /// Non-blocking receive: the next event, or `None` when empty/closed. The
-    /// `Result` wrapper remains API-compatible with the old broadcast stream;
-    /// queue compaction is reported as an `AgentEvent::Notice`, not an error.
+    /// `Result` wrapper reports a lagging viewer as `Err(missed)`: the broadcast
+    /// dropped `missed` events for this subscriber because it was too slow.
     pub fn try_next(&mut self) -> Option<Result<AgentEvent, u64>> {
-        self.rx.try_recv().map(Ok)
+        match self.rx.try_recv() {
+            Ok(event) => Some(Ok(event)),
+            Err(broadcast::error::TryRecvError::Lagged(missed)) => Some(Err(missed)),
+            Err(broadcast::error::TryRecvError::Empty) => None,
+            Err(broadcast::error::TryRecvError::Closed) => None,
+        }
     }
 
     /// Blocking async receive (for hosts running a tokio runtime).
     pub async fn recv(&mut self) -> Option<Result<AgentEvent, u64>> {
-        self.rx.recv().await.map(Ok)
+        match self.rx.recv().await {
+            Ok(event) => Some(Ok(event)),
+            Err(broadcast::error::RecvError::Lagged(missed)) => Some(Err(missed)),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
     }
 }

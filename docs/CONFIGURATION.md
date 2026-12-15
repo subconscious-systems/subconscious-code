@@ -100,6 +100,7 @@ environment-variable name, while the secret stays in that variable.
 | `SC_MOUSE` | Capture mouse input in the TUI | `true` |
 | `SC_SANDBOX` | Enable the Linux Bash sandbox | `false` |
 | `SC_SANDBOX_NET` | Permit network inside that sandbox | `false` |
+| `SC_COLLAB_TOKEN` | Shared secret for a collaborative session (required for a non-loopback bind) | unset |
 
 Boolean variables accept `1/0`, `true/false`, `yes/no`, and `on/off`, without
 case sensitivity. Context caps also have direct `SC_*` forms such as
@@ -123,6 +124,26 @@ export SC_DLR_ENABLED=true
 `provider.request_transport` remains available for compatibility and expert
 rollouts: `json` disables DLR, `auto` safely prefers it, and `dlr` fails closed.
 The simpler `dlr_enabled` setting wins when both are present.
+
+## Collaborative sessions
+
+Share one live session with another machine on a Tailscale network. One node
+hosts the agent, workspace, model credential, and session file; the other
+attaches as a view + prompt client that runs no agent and writes nothing to
+local disk.
+
+```sh
+# host (owns the agent + session; bind a tailnet address to restrict reach)
+SC_COLLAB_TOKEN=choose-a-secret marathon collab host --bind 100.x.y.z:8790
+
+# client (streams the live session and can submit prompts)
+SC_COLLAB_TOKEN=choose-a-secret marathon collab join 100.x.y.z:8790
+```
+
+A non-loopback bind without `SC_COLLAB_TOKEN` is refused. Only the conversation
+is shared — the working tree is not, so keep the repo in sync with
+git/Syncthing. Remote prompts are attributed to the submitting node in the
+transcript.
 
 ## Permissions
 

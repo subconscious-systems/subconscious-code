@@ -8,10 +8,11 @@
 //! grant-push arm runs.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A prompter's response to an Ask.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AskResponse {
     /// Run this one call only.
     Once,

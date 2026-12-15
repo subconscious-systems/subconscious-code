@@ -20,7 +20,7 @@ serde_json = "1.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # M0: rt + macros. M1: sync (semaphore). M2: process + io-util + time (Bash).
 # Later milestones may add fs/signal.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs", "net"] }
 tokio-stream = "0.1"
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt", "io"] }
@@ -41,6 +41,9 @@ insta = "1"
 sha2 = "0.10"
 blake3 = "1"
 libc = "0.2"
+# Base64 for binary payloads (file-change artifact bytes) on the collab wire and
+# in serde-encoded event frames.
+base64 = "0.22"
 # Wall-clock turn/message timestamps in the TUI (opencode #52748).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dlr-sidecar = { path = "integrations/dlr/crates/sidecar" }

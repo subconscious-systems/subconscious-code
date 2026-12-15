@@ -12,7 +12,7 @@
 //! - `Quit` cancels any in-flight turn and exits (dropping `driver_tx` lets the
 //!   driver exit once its current turn finishes).
 
-use rc_core::PermissionChecker;
+use rc_core::{Author, PermissionChecker};
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -40,8 +40,9 @@ pub(crate) async fn pump_task(
                 if let Some(DriverFeedback::TurnFinished { turn_id }) = feedback {
                     if active.as_ref().is_some_and(|(active_id, _)| *active_id == turn_id) {
                         active = None;
-                        if let Some(prompt) = queued.pop_front() {
-                            let Some(next) = start_turn(&mut next_turn_id, prompt, &driver_tx).await
+                        if let Some((prompt, author)) = queued.pop_front() {
+                            let Some(next) =
+                                start_turn(&mut next_turn_id, prompt, author, &driver_tx).await
                             else {
                                 break;
                             };
@@ -62,16 +63,33 @@ pub(crate) async fn pump_task(
                     ));
                     continue;
                 }
-                let Some(next) = start_turn(&mut next_turn_id, prompt, &driver_tx).await else {
+                let Some(next) = start_turn(&mut next_turn_id, prompt, None, &driver_tx).await
+                else {
+                    break;
+                };
+                active = Some(next);
+            }
+            UserAction::RemoteSubmit { prompt, author } => {
+                if active.is_some() {
+                    events.send(AgentEvent::Notice(
+                        "a turn is already running; the remote submission was queued".into(),
+                    ));
+                    queued.push_back((prompt, Some(author)));
+                    continue;
+                }
+                let Some(next) =
+                    start_turn(&mut next_turn_id, prompt, Some(author), &driver_tx).await
+                else {
                     break;
                 };
                 active = Some(next);
             }
             UserAction::Queue(prompt) => {
                 if active.is_some() {
-                    queued.push_back(prompt);
+                    queued.push_back((prompt, None));
                 } else {
-                    let Some(next) = start_turn(&mut next_turn_id, prompt, &driver_tx).await else {
+                    let Some(next) = start_turn(&mut next_turn_id, prompt, None, &driver_tx).await
+                    else {
                         break;
                     };
                     active = Some(next);
@@ -145,6 +163,7 @@ pub(crate) async fn pump_task(
 async fn start_turn(
     next_turn_id: &mut u64,
     prompt: String,
+    author: Option<Author>,
     driver_tx: &mpsc::Sender<DriverCmd>,
 ) -> Option<(u64, CancellationToken)> {
     *next_turn_id = next_turn_id.wrapping_add(1);
@@ -154,6 +173,7 @@ async fn start_turn(
         .send(DriverCmd::Run {
             turn_id,
             prompt,
+            author,
             cancel: token.clone(),
         })
         .await

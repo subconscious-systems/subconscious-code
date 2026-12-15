@@ -1699,6 +1699,7 @@ dependencies = [
  "crossterm",
  "libc",
  "rc-algebra",
+ "rc-collab",
  "rc-config",
  "rc-core",
  "rc-ctx",
@@ -1721,6 +1722,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-collab"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "rc-core",
+ "rc-rt",
+ "rc-session",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rc-config"
 version = "0.1.6"
 dependencies = [
@@ -1734,6 +1752,7 @@ name = "rc-core"
 version = "0.1.6"
 dependencies = [
  "async-trait",
+ "base64",
  "blake3",
  "libc",
  "rc-algebra",
@@ -1819,6 +1838,7 @@ dependencies = [
  "async-trait",
  "rc-core",
  "rc-session",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1891,6 +1911,7 @@ dependencies = [
  "rc-core",
  "rc-rt",
  "rc-session",
+ "serde",
  "serde_json",
  "similar 0.5.0",
  "tempfile",

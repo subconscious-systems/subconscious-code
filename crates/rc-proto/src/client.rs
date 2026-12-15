@@ -748,6 +748,42 @@ impl ChatClient {
         Ok(parsed)
     }
 
+    /// List the model ids the provider advertises (`GET {base_url}/models`).
+    /// Used to populate the `/model` selector. Non-streaming and short-timeout:
+    /// an unreachable or slow endpoint must not stall the UI.
+    pub async fn list_models(&self) -> Result<Vec<String>, ProtoError> {
+        #[derive(serde::Deserialize)]
+        struct ModelList {
+            #[serde(default)]
+            data: Vec<ModelEntry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ModelEntry {
+            id: String,
+        }
+
+        let url = format!("{}/models", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.api_key.clone())
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        let list: ModelList = resp.json().await?;
+
+        let mut ids: Vec<String> = list
+            .data
+            .into_iter()
+            .map(|m| m.id)
+            .filter(|id| !id.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// One streaming round trip. Returns an [`AgentStreamEvent`] stream and the
     /// number of wire-layer retries (429/5xx) the request survived (0 for a clean
     /// first attempt), surfaced to the host via `EventSink::on_retry` and
@@ -1115,6 +1151,21 @@ mod tests {
             !ChatClient::is_transient_transport(&err),
             "timeout must not retry: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn list_models_returns_sorted_deduped_ids() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/models"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}]}),
+            ))
+            .mount(&server)
+            .await;
+        let client = ChatClient::new(server.uri(), "k".to_string(), "m".to_string(), None).unwrap();
+        let models = client.list_models().await.expect("list");
+        assert_eq!(models, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[tokio::test]

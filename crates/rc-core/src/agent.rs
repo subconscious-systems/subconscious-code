@@ -10,11 +10,13 @@ use crate::prompt::{AskResponse, Prompter};
 use crate::registry::ToolRegistry;
 use crate::tool::{Artifact, Concurrency, SandboxPolicy, Tool, ToolCtx, ToolOutcome};
 use crate::turn::{
-    ModelTrace, PartialStreamResponse, PartialToolCall, Session, ToolCall, ToolResultBody, Turn,
+    Author, ModelTrace, PartialStreamResponse, PartialToolCall, Session, ToolCall, ToolResultBody,
+    Turn,
 };
 use rc_perm::{Decision, PermissionChecker};
 use rc_proto::{CompleteOpts, FinishReason, ProtoError, ToolChoiceValue, Usage, WireMessage};
 use rc_tokenize::Estimator;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -30,7 +32,7 @@ pub enum LoopError {
 }
 
 /// How a turn ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopOutcome {
     Stop,
     Length,
@@ -701,6 +703,22 @@ impl AgentLoop {
         prompter: &dyn Prompter,
         cancel: CancellationToken,
     ) -> Result<LoopOutcome, LoopError> {
+        self.run_authored(session, user_input, None, sink, prompter, cancel)
+            .await
+    }
+
+    /// Like [`run`](Self::run), but records who submitted the prompt. Used by
+    /// shared (collaborative) sessions so the persisted `Turn::User` carries its
+    /// author; local sessions call `run`, which passes `None`.
+    pub async fn run_authored(
+        &self,
+        session: &mut Session,
+        user_input: String,
+        author: Option<Author>,
+        sink: &dyn EventSink,
+        prompter: &dyn Prompter,
+        cancel: CancellationToken,
+    ) -> Result<LoopOutcome, LoopError> {
         // opencode #52452: a crash or kill between an assistant tool-call turn
         // and its results leaves unpaired `tool_calls` in the loaded history.
         // OpenAI-compatible gateways reject the very next request then
@@ -716,6 +734,7 @@ impl AgentLoop {
             Turn::User {
                 content: Arc::from(user_input),
                 ts: SystemTime::now(),
+                author,
             },
         );
         let turn_start = SystemTime::now();
@@ -2249,6 +2268,7 @@ mod repair_tests {
             Turn::User {
                 content: "hi".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
             assistant(&[("c1", "Read"), ("c2", "Grep")]),
         ]);
@@ -2331,6 +2351,7 @@ mod repair_tests {
             Turn::User {
                 content: "next prompt".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
             assistant(&[("c9", "Grep")]),
             answered("c9"),

@@ -1316,6 +1316,46 @@ fn selectable_transcript_line(state: &ViewState, index: usize) -> Option<String>
     )
 }
 
+/// Refresh the animated/live rows of a cached transcript window in place.
+///
+/// `sources` maps each *visual* row to `(global_index, source_row)` and holds
+/// one entry per visual row, while `lines` holds one per fitted line — so
+/// `sources` is longer than `lines` whenever a fitted line wraps onto several
+/// rows. The line index therefore advances only at a row-0 start; indexing
+/// `lines` with the physical offset would overrun it (the panic this guards).
+#[allow(clippy::too_many_arguments)]
+fn refresh_cached_rows(
+    lines: &mut [Line<'static>],
+    sources: &[(usize, usize)],
+    transcript_len: usize,
+    has_stream: bool,
+    busy: bool,
+    animated_reasoning: bool,
+    live_lines: &[Line<'static>],
+    now: Instant,
+    reasoning_started: Option<Instant>,
+    turn_started: Option<Instant>,
+) {
+    let mut line_index = 0usize;
+    for &(source, row) in sources {
+        if row != 0 {
+            continue;
+        }
+        if line_index >= lines.len() {
+            break;
+        }
+        if animated_reasoning && source == transcript_len {
+            lines[line_index] =
+                animated_live_reasoning_line(now, reasoning_started.or(turn_started));
+        } else if !has_stream && busy && source >= transcript_len {
+            if let Some(line) = live_lines.get(source - transcript_len) {
+                lines[line_index] = line.clone();
+            }
+        }
+        line_index += 1;
+    }
+}
+
 fn draw_transcript(frame: &mut Frame, state: &mut ViewState, area: Rect, now: Instant) {
     let h = area.height as usize;
     let w = area.width;
@@ -1418,19 +1458,26 @@ fn draw_transcript(frame: &mut Frame, state: &mut ViewState, area: Rect, now: In
     let animated_reasoning =
         has_stream && !state.current_reasoning.is_empty() && state.reasoning_elapsed.is_none();
     if state.wrap_cache.key == Some(key) {
-        // Cache hit: only refresh the animated rows.
-        for (offset, (source, row)) in state.wrap_cache.physical_sources.iter().enumerate() {
-            if animated_reasoning && *source == tr_len && *row == 0 {
-                state.wrap_cache.lines[offset] = animated_live_reasoning_line(
-                    now,
-                    state.reasoning_started.or(state.turn_started),
-                );
-            } else if !has_stream && state.busy && *row == 0 && *source >= tr_len {
-                if let Some(line) = live_lines.get(*source - tr_len) {
-                    state.wrap_cache.lines[offset] = line.clone();
-                }
-            }
-        }
+        // Cache hit: refresh only the animated rows. `physical_sources` is one
+        // entry per visual row and `lines` one per fitted line, so they differ
+        // in length when a line wraps; the helper walks the line index safely.
+        let WrapCache {
+            lines,
+            physical_sources,
+            ..
+        } = &mut state.wrap_cache;
+        refresh_cached_rows(
+            lines,
+            physical_sources,
+            tr_len,
+            has_stream,
+            state.busy,
+            animated_reasoning,
+            &live_lines,
+            now,
+            state.reasoning_started,
+            state.turn_started,
+        );
     } else {
         // Cache miss: rebuild the fitted rows for this window.
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(end - start);
@@ -2799,12 +2846,13 @@ fn draw_menu_overlay(frame: &mut Frame, menu: &MenuState, area: Rect, now: Insta
 
     let rows = menu.rows();
     if rows.is_empty() {
-        // Only reachable with no sessions on disk yet. Say so rather than
-        // showing an empty box the user can't tell from a bug.
-        lines.push(Line::styled(
-            "  no sessions yet — start one and it'll show up here".to_string(),
-            p.chrome(),
-        ));
+        // Only reachable with no sessions on disk yet (or an empty model list).
+        // Say so rather than showing an empty box the user can't tell from a bug.
+        let empty_msg = match &menu.page {
+            MenuPage::Models(_) => "  no models — the provider returned none; type /model <name>",
+            _ => "  no sessions yet — start one and it'll show up here",
+        };
+        lines.push(Line::styled(empty_msg.to_string(), p.chrome()));
     }
     // Keep the selected row on screen: rows beyond the box scroll as a window
     // around the cursor rather than being clipped invisibly.
@@ -2834,6 +2882,8 @@ fn draw_menu_overlay(frame: &mut Frame, menu: &MenuState, area: Rect, now: Insta
         ]));
         let hint = if menu.editing_api_key {
             "  api key · ↵ save · Esc cancel"
+        } else if menu.editing_connect {
+            "  ↵ connect · Esc cancel"
         } else {
             "  ↵ save · Esc cancel"
         };
@@ -2868,6 +2918,8 @@ fn menu_heading(menu: &MenuState) -> String {
             None => dir.display().to_string(),
         },
         MenuPage::Settings => "settings".to_string(),
+        MenuPage::Models(list) => format!("models ({})", list.len()),
+        MenuPage::Session => "share & connect".to_string(),
     }
 }
 
@@ -2878,6 +2930,10 @@ fn menu_help(menu: &MenuState) -> &'static str {
         MenuPage::Projects => "↑↓ move · ↵ open · ← back · r refresh · Esc close",
         MenuPage::Sessions(_) => "↑↓ move · ↵ resume · ← back · Esc close",
         MenuPage::Settings => "↑↓ move · ↵ edit/add · ←→ change · d remove model · Esc close",
+        MenuPage::Models(_) => "↑↓ move · ↵ select · ← back · Esc close",
+        MenuPage::Session => {
+            "↑↓ move · ↵ select · a add · c connect · d remove · ← back · Esc close"
+        }
     }
 }
 
@@ -2906,6 +2962,16 @@ fn menu_row_line(menu: &MenuState, row: &Row, selected: bool, now: Instant) -> L
             format!("{:<20} {}", "Change API key", menu.api_key_source)
         }
         Row::Close => "Close".to_string(),
+        Row::Model(name) => {
+            // Mark the active model so the selector shows what a miss would
+            // change. `settings.model` is the resolved active model.
+            let marker = if name == &menu.settings.model {
+                "  ● "
+            } else {
+                "    "
+            };
+            format!("{marker}{name}")
+        }
         Row::Project(dir) => match menu.project(dir) {
             Some(proj) => format!(
                 "{:<28} {:>12}  {}",
@@ -2915,6 +2981,13 @@ fn menu_row_line(menu: &MenuState, row: &Row, selected: bool, now: Instant) -> L
             ),
             None => dir.display().to_string(),
         },
+        Row::Share => "Share this session".to_string(),
+        Row::Peer(i) => match menu.peers.get(*i) {
+            Some(peer) => format!("{:<18} {}", ellipsize(&peer.name, 18), peer.addr()),
+            None => "(missing)".to_string(),
+        },
+        Row::AddPeer => "+ Add a machine…".to_string(),
+        Row::ConnectTo => "⇢ Connect to an address…".to_string(),
         Row::Session(path) => {
             let info = menu
                 .projects
@@ -3037,6 +3110,43 @@ mod tests {
         out
     }
 
+    /// A fitted line that wraps onto a second visual row makes
+    /// `physical_sources` longer than `lines`; refreshing the cached window
+    /// must not index past `lines` (regression: "len is 8 but the index is 8").
+    #[test]
+    fn cached_row_refresh_does_not_overrun_when_a_line_wraps() {
+        fn line_text(line: &Line<'static>) -> String {
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        }
+        let mut lines: Vec<Line<'static>> =
+            (0..8).map(|i| Line::from(format!("line{i}"))).collect();
+        // 8 fitted lines, but line 3 occupies two visual rows → 9 sources.
+        let mut sources: Vec<(usize, usize)> = Vec::new();
+        for s in 0..8usize {
+            sources.push((s, 0));
+            if s == 3 {
+                sources.push((s, 1));
+            }
+        }
+        assert_eq!(sources.len(), 9, "one line wrapped to two rows");
+        let live: Vec<Line<'static>> = (0..8).map(|i| Line::from(format!("live{i}"))).collect();
+        refresh_cached_rows(
+            &mut lines,
+            &sources,
+            2,     // transcript_len: sources 2..7 are live rows
+            false, // has_stream
+            true,  // busy
+            false, // animated_reasoning
+            &live,
+            Instant::now(),
+            None,
+            None,
+        );
+        // Line index 7 maps to source 7 → live[5]; index 0 is below tr_len.
+        assert_eq!(line_text(&lines[7]), "live5");
+        assert_eq!(line_text(&lines[0]), "line0");
+    }
+
     /// A menu fixture with two projects, so the render tests don't touch the
     /// real `~/.sc`.
     fn sample_menu(page: crate::menu::MenuPage) -> crate::menu::MenuState {
@@ -3070,9 +3180,11 @@ mod tests {
             settings: rc_config::Settings::load(std::path::Path::new("/nonexistent")),
             editing: None,
             editing_api_key: false,
+            editing_connect: false,
             status: None,
             pending_outcome: None,
             api_key_source: String::new(),
+            peers: Vec::new(),
         };
         menu.resolve_api_key_source();
         menu
@@ -3309,6 +3421,31 @@ mod tests {
         assert!(
             !screen.contains("zsh startup"),
             "only this project's sessions: {screen}"
+        );
+    }
+
+    /// The `/model` selector lists the provider's models under a count heading.
+    #[test]
+    fn menu_models_page_lists_models() {
+        let page =
+            crate::menu::MenuPage::Models(vec!["gpt-alpha".to_string(), "gpt-beta".to_string()]);
+        let screen = menu_screen(page);
+        assert!(screen.contains("models (2)"), "heading: {screen}");
+        assert!(screen.contains("gpt-alpha"), "first model: {screen}");
+        assert!(screen.contains("gpt-beta"), "second model: {screen}");
+    }
+
+    /// The `/session` selector offers sharing and adding a machine, even with
+    /// no saved machines yet.
+    #[test]
+    fn menu_session_page_lists_share_and_add() {
+        let screen = menu_screen(crate::menu::MenuPage::Session);
+        assert!(screen.contains("share & connect"), "heading: {screen}");
+        assert!(screen.contains("Share this session"), "share row: {screen}");
+        assert!(screen.contains("+ Add a machine"), "add row: {screen}");
+        assert!(
+            screen.contains("Connect to an address"),
+            "connect row: {screen}"
         );
     }
 
@@ -3887,6 +4024,28 @@ mod tests {
         assert!(
             screen.contains("streaming answer"),
             "in-progress text: {screen}"
+        );
+    }
+
+    /// Scrolling up (follow off + a held `scroll_top`) must reveal earlier
+    /// transcript lines — the window honors `scroll_top` rather than pinning to
+    /// the bottom. Guards the keyboard scrollback path (↑/PgUp).
+    #[test]
+    fn scrolled_up_window_shows_earlier_history() {
+        let mut state = ViewState::new("m".into());
+        for i in 0..30 {
+            state.transcript.push(Line::from(format!("line {i:02}")));
+        }
+        state.follow = false;
+        state.scroll_top = 0;
+        let screen = rendered_sized(&mut state, 40, 12);
+        assert!(
+            screen.contains("line 00"),
+            "oldest line visible at top: {screen}"
+        );
+        assert!(
+            !screen.contains("line 29"),
+            "newest line hidden while scrolled up: {screen}"
         );
     }
 

@@ -3,7 +3,7 @@
 //! `UserAction`s directly — the pump translates those into `DriverCmd`s and
 //! owns the per-turn cancel token.
 
-use rc_core::{AgentLoop, AgentMode, EventSink, NoteKind, Session, Turn};
+use rc_core::{AgentLoop, AgentMode, Author, EventSink, NoteKind, Session, Turn};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +18,8 @@ pub(crate) enum DriverCmd {
     Run {
         turn_id: u64,
         prompt: String,
+        /// Who submitted the prompt (shared sessions only; `None` locally).
+        author: Option<Author>,
         cancel: CancellationToken,
     },
     /// Update `session.mode` for rendering/persistence (enforcement already
@@ -69,11 +71,19 @@ pub(crate) async fn driver_task(task: DriverTask, mut cmds: mpsc::Receiver<Drive
             DriverCmd::Run {
                 turn_id,
                 prompt,
+                author,
                 cancel,
             } => {
                 events.send(AgentEvent::Ready);
                 let outcome = agent
-                    .run(&mut session, prompt, sink.as_ref(), &prompter, cancel)
+                    .run_authored(
+                        &mut session,
+                        prompt,
+                        author,
+                        sink.as_ref(),
+                        &prompter,
+                        cancel,
+                    )
                     .await;
                 match outcome {
                     Ok(o) => {

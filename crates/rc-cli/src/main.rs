@@ -130,7 +130,7 @@ struct Cli {
 }
 
 /// Optional subcommands. `None` (bare `marathon`, or `marathon -p "..."`) runs the agent.
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Command {
     /// Verify the endpoint before trusting it: config, non-streaming, streaming,
     /// and tool-call support. Exits non-zero if a check fails. Runs before the
@@ -148,6 +148,40 @@ enum Command {
         /// Emit a machine-readable status object.
         #[arg(long)]
         json: bool,
+    },
+    /// Share one live session with another machine over the tailnet.
+    /// `host` runs the agent and serves it; `join` is a view + prompt client
+    /// that runs no agent and writes nothing to local disk.
+    Collab {
+        #[command(subcommand)]
+        action: CollabAction,
+    },
+}
+
+/// The two sides of a collaborative session.
+#[derive(Subcommand, Debug, Clone)]
+enum CollabAction {
+    /// Own the agent, session file, workspace, and model credential, and serve
+    /// them over TCP. Requires a token (SC_COLLAB_TOKEN) unless bound to
+    /// loopback.
+    Host {
+        /// Address to bind. Use a tailnet address to restrict reachability.
+        #[arg(long, default_value = "0.0.0.0:8790")]
+        bind: String,
+        /// This node's display name (defaults to the hostname).
+        #[arg(long)]
+        node: Option<String>,
+        /// Share this existing session file instead of starting a new session.
+        #[arg(long, value_name = "PATH")]
+        resume: Option<PathBuf>,
+    },
+    /// Join a shared session as a view + prompt client.
+    Join {
+        /// `host:port` to connect to (a tailnet name or `100.x` address).
+        addr: String,
+        /// This node's display name (defaults to the hostname).
+        #[arg(long)]
+        node: Option<String>,
     },
 }
 
@@ -174,7 +208,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(mut cli: Cli) -> Result<()> {
     // Version discovery is independent of the model endpoint, project, and API
     // key. Keep it ahead of settings/first-run setup so `marathon update` is useful
     // even on a machine that has not configured the agent yet.
@@ -184,7 +218,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     let benchmark_mode = cli.benchmark_report.is_some() || cli.benchmark_trajectory.is_some();
     let mut settings = Settings::load(&std::env::current_dir()?);
-    let model_override = cli.model.clone();
+    let mut model_override = cli.model.clone();
     let base_url_override = cli.base_url.clone();
     if let Some(m) = model_override.clone() {
         settings.model = m;
@@ -202,9 +236,28 @@ async fn run(cli: Cli) -> Result<()> {
 
     tracing::debug!(model = %settings.model, base_url = %settings.base_url, "settings loaded");
 
+    // Collaborative sessions. A client (`join`) needs no API key, session, or
+    // tools, so it runs before the agent is built. A host (`host`) is the
+    // ordinary interactive path plus a listener, so it just records the config
+    // and falls through.
+    let mut collab_host: Option<CollabHostConfig> = None;
+    if let Some(Command::Collab { action }) = cli.command.clone() {
+        match action {
+            CollabAction::Join { addr, node } => {
+                return run_collab_join(&addr, None, node, &settings).await;
+            }
+            CollabAction::Host { bind, node, resume } => {
+                if let Some(path) = resume {
+                    cli.resume = Some(path);
+                }
+                collab_host = Some(CollabHostConfig::resolve(bind, node)?);
+            }
+        }
+    }
+
     // `marathon doctor` runs before the API-key requirement so it can *report* a
     // missing key as a failed check instead of erroring out with no diagnostics.
-    if let Some(command) = cli.command {
+    if let Some(command) = cli.command.clone() {
         match command {
             Command::Doctor { body_ladder } => {
                 let ok = doctor::run(&settings, body_ladder).await?;
@@ -215,6 +268,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             // Handled before settings are loaded above.
             Command::Update { .. } => unreachable!("update returned before agent setup"),
+            // Dispatched above.
+            Command::Collab { .. } => {}
         }
     }
 
@@ -427,11 +482,16 @@ async fn run(cli: Cli) -> Result<()> {
     // switch sessions without restarting the process. The TUI returns the
     // session it wants next; everything cwd-scoped is rebuilt around it here,
     // which is precisely why the switch can't happen inside rc-tui.
+    // Advertised models for the `/model` selector, fetched once (best-effort).
+    let available_models = fetch_available_models(&settings, &api_key).await;
     loop {
         let model_name = session.model.clone();
         // Kept for the reload path, which needs them after `session` has moved
         // into the TUI.
         let session_id = session.id.clone();
+        // Kept for the `/session share` path, which rebuilds the same session
+        // after the TUI hands back the outcome.
+        let session_cwd = session.cwd.clone();
         let next = run_tui(
             Arc::new(build_agent(&session, &api_key, &settings)?),
             session,
@@ -440,12 +500,17 @@ async fn run(cli: Cli) -> Result<()> {
             mode,
             session_path.clone(),
             settings.mouse,
+            collab_host.take(),
+            available_models.clone(),
         )
         .await?;
         let Some(next) = next else { return Ok(()) };
         // A reload re-enters the *same* session, so it restores that session's
         // own mode exactly as a resume does.
-        let reload_settings = matches!(&next, rc_tui::Outcome::Reload);
+        let reload_settings = matches!(
+            &next,
+            rc_tui::Outcome::Reload | rc_tui::Outcome::SetModel(_)
+        );
         let switched_to_existing =
             matches!(&next, rc_tui::Outcome::Resume(_) | rc_tui::Outcome::Reload);
         let (next_session, next_path) = match next {
@@ -473,6 +538,72 @@ async fn run(cli: Cli) -> Result<()> {
                     format!("/menu: could not reopen {} to reload", path.display())
                 })?;
                 (reloaded, Some(path))
+            }
+            // `/session share`: keep this session and start a collaboration
+            // listener on the next TUI iteration (`run_tui` reads `collab_host`).
+            rc_tui::Outcome::Share { bind } => {
+                let bind = bind.unwrap_or_else(|| "0.0.0.0:8790".to_string());
+                // A non-loopback bind requires a token. Reuse SC_COLLAB_TOKEN if
+                // set; otherwise mint an ephemeral one and hand it to the joiner
+                // in the printed join string, so no setup is needed to share.
+                let mut token = collab_token();
+                if token.is_empty() {
+                    token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+                }
+                collab_host = Some(CollabHostConfig {
+                    bind,
+                    token,
+                    node: default_node(),
+                });
+                let path = session_path
+                    .clone()
+                    .unwrap_or_else(|| sessions_dir.join(format!("{session_id}.jsonl")));
+                // Re-open the existing file (append, history preserved) if there
+                // is one; otherwise stay fresh so `run_tui` creates the store
+                // lazily. Opening a not-yet-existing file, or lazily recreating
+                // one that already exists, would fail or truncate history.
+                if path.exists() {
+                    let resumed = rc_session::load(&path).unwrap_or_else(|_| {
+                        Session::new(
+                            session_id.clone(),
+                            session_cwd.clone(),
+                            settings.model.clone(),
+                        )
+                    });
+                    (resumed, Some(path))
+                } else {
+                    (
+                        Session::new(
+                            session_id.clone(),
+                            session_cwd.clone(),
+                            settings.model.clone(),
+                        ),
+                        None,
+                    )
+                }
+            }
+            // `/session connect`: hand off to the join path, which runs a
+            // remote-runtime TUI over the host's stream.
+            rc_tui::Outcome::Connect { addr, token } => {
+                return run_collab_join(&addr, token, None, &settings).await;
+            }
+            // `/model <name>`: persist the choice (roster + active model) and
+            // rebuild the client against it, keeping the conversation — reloaded
+            // from its file, exactly like `/menu` → Reload.
+            rc_tui::Outcome::SetModel(name) => {
+                if let Err(err) = rc_config::edit::add_model(&name, &settings) {
+                    eprintln!("model switch failed: {err}");
+                }
+                // The explicit choice wins over a startup `--model`/env override.
+                model_override = Some(name.clone());
+                let path = session_path
+                    .clone()
+                    .unwrap_or_else(|| sessions_dir.join(format!("{session_id}.jsonl")));
+                let mut reloaded = rc_session::load(&path).unwrap_or_else(|_| {
+                    Session::new(session_id.clone(), session_cwd.clone(), name.clone())
+                });
+                reloaded.model = name;
+                (reloaded, path.exists().then_some(path))
             }
         };
         session = next_session;
@@ -1495,6 +1626,7 @@ mod benchmark_report_tests {
             Turn::User {
                 content: Arc::from("secret benchmark prompt"),
                 ts: std::time::SystemTime::now(),
+                author: None,
             },
             Turn::Assistant {
                 text: Arc::from(""),
@@ -1616,6 +1748,7 @@ mod benchmark_report_tests {
             &Turn::User {
                 content: "work in progress".into(),
                 ts: std::time::SystemTime::now(),
+                author: None,
             },
         );
 
@@ -2077,10 +2210,148 @@ fn publish_checkpoint(
 
 /// Interactive TUI: wire the agent loop into the rc-rt runtime and hand it to
 /// rc-tui. The TUI is a blocking poll loop, so it runs on a `spawn_blocking`
-/// thread — the rc-rt driver/pump keep running on this runtime's worker pool.
+/// Resolved host-side collaboration settings.
+#[derive(Clone)]
+struct CollabHostConfig {
+    bind: String,
+    token: String,
+    node: String,
+}
+
+impl CollabHostConfig {
+    fn resolve(bind: String, node: Option<String>) -> Result<Self> {
+        Ok(Self {
+            bind,
+            token: collab_token(),
+            node: node.unwrap_or_else(default_node),
+        })
+    }
+}
+
+/// Shared secret for a collaborative session; empty means loopback-only.
+fn collab_token() -> String {
+    std::env::var("SC_COLLAB_TOKEN").unwrap_or_default()
+}
+
+/// A best-effort node name for display and presence.
+fn default_node() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "marathon".to_string())
+}
+
+/// The host part of a bind address, resolved to something the peer can dial.
+/// A wildcard bind (`0.0.0.0`/`::`) is replaced by this machine's routable IPv4.
+fn reachable_host(bind: &str) -> String {
+    let host = bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind);
+    if !matches!(host, "0.0.0.0" | "::" | "[::]" | "") {
+        return host.to_string();
+    }
+    local_ipv4().unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Best-effort routable IPv4. A UDP socket is "connected" (no packets are sent)
+/// to let the kernel pick the interface it would use; the Tailscale CGNAT
+/// address is probed first so a tailnet IP wins when Tailscale is up.
+fn local_ipv4() -> Option<String> {
+    for probe in ["100.100.100.100:80", "8.8.8.8:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(probe).is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if !addr.ip().is_loopback() {
+                    return Some(addr.ip().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Join a shared session as a view + prompt client. Runs no agent and writes
+/// nothing to disk; the host's history seeds the transcript.
+async fn run_collab_join(
+    addr: &str,
+    token: Option<String>,
+    node: Option<String>,
+    settings: &Settings,
+) -> Result<()> {
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "marathon collab join needs a terminal for the interactive TUI.\n\
+             Run it directly in a terminal on the client machine."
+        );
+    }
+    let node = node.unwrap_or_else(default_node);
+    let token = token.unwrap_or_else(collab_token);
+    let client = rc_collab::connect(addr, &token, &node)
+        .await
+        .context("joining the collaborative session")?;
+
+    let model_name = client.model_name.clone();
+    let initial_mode = client.initial_mode;
+    let history = client.history.clone();
+    let cwd = std::env::current_dir()?;
+    let mouse = settings.mouse;
+    let peer_detail = addr.to_string();
+    let runtime = client.runtime;
+
+    match tokio::task::spawn_blocking(move || {
+        rc_tui::run(
+            Box::new(runtime),
+            rc_tui::SessionInit {
+                model_name,
+                cwd,
+                initial_mode,
+                history,
+                mouse,
+                available_models: Vec::new(),
+                initial_peer: Some(rc_rt::PeerStatus {
+                    role: "client".to_string(),
+                    connected: true,
+                    detail: peer_detail,
+                }),
+            },
+        )
+    })
+    .await
+    {
+        Ok(inner) => inner.map(|_| ()),
+        Err(join_err) => Err(anyhow::anyhow!("TUI task failed: {join_err}")),
+    }
+}
+
+/// Best-effort fetch of the provider's advertised models (`GET /models`) for
+/// the `/model` selector. Never fatal: on any error it falls back to the saved
+/// roster, so startup does not block on an unreachable endpoint.
+async fn fetch_available_models(settings: &Settings, api_key: &str) -> Vec<String> {
+    let Ok(client) = ChatClient::new(
+        settings.base_url.clone(),
+        api_key.to_string(),
+        settings.model.clone(),
+        Some(std::time::Duration::from_secs(8)),
+    ) else {
+        return settings.models.clone();
+    };
+    match client.list_models().await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => settings.models.clone(),
+        Err(err) => {
+            tracing::debug!(error = %err, "model list fetch failed; using saved roster");
+            settings.models.clone()
+        }
+    }
+}
+
+/// Launch the interactive TUI on a blocking thread — the rc-rt driver/pump keep
+/// running on this runtime's worker pool.
 ///
 /// A `SessionStore` is created (or, for a resumed session, re-opened) under
 /// `sessions_dir` so the conversation persists across restarts (§9, M5).
+#[allow(clippy::too_many_arguments)]
 async fn run_tui(
     agent: Arc<AgentLoop>,
     session: Session,
@@ -2089,9 +2360,12 @@ async fn run_tui(
     initial_mode: AgentMode,
     resumed_path: Option<PathBuf>,
     mouse: bool,
+    collab: Option<CollabHostConfig>,
+    available_models: Vec<String>,
 ) -> Result<Option<rc_tui::Outcome>> {
     let cwd = session.cwd.clone();
     let history = session.messages.clone();
+    let session_id = session.id.clone();
 
     // Fail with a useful message instead of crossterm's raw-mode error. Without
     // this, a piped or non-tty invocation dies with "Device not configured
@@ -2116,9 +2390,12 @@ async fn run_tui(
     let store = if is_resumed {
         // Preserve the exact selected/`--resume` path. Reconstructing a path
         // from the id would append somewhere else for imported session files.
-        Some(rc_session::SessionStore::open_append(path)?)
+        Some(rc_session::SessionStore::open_append(path.clone())?)
     } else {
-        Some(rc_session::SessionStore::create_lazy(path, &session)?)
+        Some(rc_session::SessionStore::create_lazy(
+            path.clone(),
+            &session,
+        )?)
     };
 
     let runtime = rc_rt::Runtime::new(agent, session, store);
@@ -2130,8 +2407,65 @@ async fn run_tui(
         ));
         control.action(rc_rt::UserAction::Quit);
     });
+
+    // Serve the session if this is a collaborative host. The listener runs for
+    // the life of the TUI; the handle is dropped with it (the task is not
+    // aborted, and the process exits with the session anyway).
+    let mut initial_peer: Option<rc_rt::PeerStatus> = None;
+    if let Some(collab) = collab {
+        let token = collab.token.clone();
+        let bind_host = collab.bind.clone();
+        let meta = rc_collab::SessionMeta {
+            session_id: session_id.clone(),
+            model: model_name.clone(),
+            initial_mode,
+            cwd: cwd.display().to_string(),
+            node: collab.node.clone(),
+            session_path: Some(path.clone()),
+        };
+        let server = rc_collab::serve(
+            rc_collab::CollabConfig {
+                bind: collab.bind,
+                token: collab.token,
+                node: collab.node,
+            },
+            meta,
+            runtime.control(),
+        )
+        .await?;
+        // Build a paste-ready join string. A wildcard bind isn't reachable as
+        // typed, so substitute this machine's routable IPv4 (the Tailscale 100.x
+        // when Tailscale is up); append the token when one is in play.
+        let port = server.local_addr.port();
+        let host = reachable_host(&bind_host);
+        let join = if token.is_empty() {
+            format!("{host}:{port}")
+        } else {
+            format!("{host}:{port}#{token}")
+        };
+        // Surface the share handle in the TUI itself (seeded at startup, since
+        // a Peer event emitted now would predate the TUI's subscriber and be
+        // dropped by the broadcast).
+        initial_peer = Some(rc_rt::PeerStatus {
+            role: "host".to_string(),
+            connected: true,
+            detail: join.clone(),
+        });
+    }
+
     match tokio::task::spawn_blocking(move || {
-        rc_tui::run(runtime, model_name, cwd, initial_mode, history, mouse)
+        rc_tui::run(
+            Box::new(runtime),
+            rc_tui::SessionInit {
+                model_name,
+                cwd,
+                initial_mode,
+                history,
+                mouse,
+                available_models,
+                initial_peer,
+            },
+        )
     })
     .await
     {
