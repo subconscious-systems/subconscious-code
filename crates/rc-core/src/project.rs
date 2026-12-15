@@ -392,6 +392,7 @@ mod tests {
             Turn::User {
                 content: "hi".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
             toolresult("c1"),
         ];
@@ -460,6 +461,7 @@ mod tests {
         let turns = vec![Turn::User {
             content: "hi".into(),
             ts: SystemTime::now(),
+            author: None,
         }];
         let wire = project_with(&turns, "CUSTOM SYSTEM PROMPT");
         assert!(matches!(
@@ -485,6 +487,7 @@ mod tests {
             Turn::User {
                 content: "old context must disappear".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
             Turn::SystemNote {
                 kind: NoteKind::Compaction,
@@ -493,6 +496,7 @@ mod tests {
             Turn::User {
                 content: "new work".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
         ];
         let wire = project(&turns);
@@ -515,6 +519,7 @@ mod tests {
             Turn::User {
                 content: "old context".into(),
                 ts: SystemTime::now(),
+                author: None,
             },
             Turn::SystemNote {
                 kind: NoteKind::Compaction,
@@ -553,6 +558,7 @@ mod tests {
             Turn::User {
                 content: big_text.clone(),
                 ts: SystemTime::now(),
+                author: None,
             },
             Turn::ToolResult {
                 call_id: "c1".into(),
@@ -653,6 +659,7 @@ mod tests {
         let turns = vec![Turn::User {
             content: big.clone(),
             ts: SystemTime::now(),
+            author: None,
         }];
         let wire = project(&turns);
         // wire[0] is the system message; the rest are the user chunks.
@@ -698,6 +705,7 @@ mod tests {
         let turns = vec![Turn::User {
             content: s.clone(),
             ts: SystemTime::now(),
+            author: None,
         }];
         let wire = project(&turns);
         // Exactly one user message, and its content shares the source Arc.

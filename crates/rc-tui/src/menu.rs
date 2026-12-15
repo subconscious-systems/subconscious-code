@@ -28,6 +28,83 @@ use rc_config::edit::{FieldKind, FieldSpec, EDITABLE};
 use rc_config::Settings;
 use rc_session::SessionInfo;
 
+/// A machine saved in the `/session` selector: a display name and the connect
+/// target, which is `addr` or `addr#token` (the `#token` form lets one saved
+/// string carry a session's shared secret). Persisted at `~/.sc/peers.json`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PeerEntry {
+    pub name: String,
+    pub target: String,
+}
+
+impl PeerEntry {
+    /// The address half (before any `#token`), for display.
+    pub fn addr(&self) -> &str {
+        self.target.split('#').next().unwrap_or(&self.target)
+    }
+
+    /// Split the target into `(addr, token?)` for an [`Outcome::Connect`].
+    pub fn connect_parts(&self) -> (String, Option<String>) {
+        match self.target.split_once('#') {
+            Some((addr, token)) if !token.is_empty() => (addr.to_string(), Some(token.to_string())),
+            _ => (self.target.clone(), None),
+        }
+    }
+}
+
+/// `~/.sc/peers.json` — the saved-machines book. Mirrors `sc_history_path`'s
+/// home lookup so a missing `HOME` yields an empty list rather than an error.
+fn peers_path() -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".sc").join("peers.json"))
+    }
+    #[cfg(windows)]
+    {
+        rc_config::user_dir().map(|dir| dir.join("peers.json"))
+    }
+}
+
+fn load_peers() -> Vec<PeerEntry> {
+    peers_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_peers(peers: &[PeerEntry]) -> std::io::Result<()> {
+    let Some(path) = peers_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no home directory for the peers book",
+        ));
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(peers).map_err(std::io::Error::other)?;
+    std::fs::write(path, json)
+}
+
+/// Parse the `/session` add-machine input: `name address[#token]`, or just
+/// `address` (the name defaults to the address). `None` when there is no
+/// address to save.
+fn parse_peer_entry(value: &str) -> Option<PeerEntry> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut parts = value.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    let (name, target) = if rest.is_empty() {
+        (first.to_string(), first.to_string())
+    } else {
+        (first.to_string(), rest.to_string())
+    };
+    (!target.is_empty()).then_some(PeerEntry { name, target })
+}
+
 /// What the menu asks the host to do after it closes. Anything that changes
 /// which session is running has to leave the TUI, since the agent loop and its
 /// cwd-scoped tools are constructed a layer up.
@@ -42,6 +119,16 @@ pub enum Outcome {
     /// file); the point is a fresh HTTP client, which is required when a
     /// newly-saved API key or request transport setting changes.
     Reload,
+    /// Share the running session so another machine can join it. `bind` is the
+    /// listen address; `None` means the default host:port. The host starts a
+    /// collaboration listener and re-enters the TUI.
+    Share { bind: Option<String> },
+    /// Join a session another machine is sharing. `token` is the shared secret
+    /// (usually taken from `SC_COLLAB_TOKEN` when `None`).
+    Connect { addr: String, token: Option<String> },
+    /// Switch the active model (from `/model <name>`). Persisted to the roster
+    /// and settings, then the client is rebuilt against it.
+    SetModel(String),
 }
 
 /// Which page is showing.
@@ -52,6 +139,11 @@ pub(crate) enum MenuPage {
     /// Sessions belonging to one project directory.
     Sessions(PathBuf),
     Settings,
+    /// The model selector: the provider's advertised models (or the saved
+    /// roster as a fallback).
+    Models(Vec<String>),
+    /// Share this session or connect to a saved machine (`/session`).
+    Session,
 }
 
 /// A project: one working directory, with the sessions recorded against it.
@@ -85,6 +177,16 @@ pub(crate) enum Row {
     NewSession(PathBuf),
     /// A settings field, by index into [`EDITABLE`].
     Field(usize),
+    /// One model in the `/model` selector.
+    Model(String),
+    /// `/session` selector: start hosting this session.
+    Share,
+    /// `/session` selector: connect to the saved machine at this index.
+    Peer(usize),
+    /// `/session` selector: add a machine (opens the name/address editor).
+    AddPeer,
+    /// `/session` selector: type an address and connect immediately.
+    ConnectTo,
     /// Open the masked API-key editor. Writes `~/.sc/key` (mode 0600) on save —
     /// not a `settings.json` field, so it has its own commit path rather than a
     /// [`FieldSpec`](rc_config::edit::FieldSpec).
@@ -111,6 +213,9 @@ pub(crate) struct MenuState {
     /// True when `editing` holds a new API key: the buffer renders masked, and
     /// [`Self::commit`] routes to `~/.sc/key` instead of `settings.json`.
     pub editing_api_key: bool,
+    /// True when `editing` holds a `/session` connect address: [`Self::commit`]
+    /// connects immediately instead of only saving the machine.
+    pub editing_connect: bool,
     /// A transient line under the page: a save confirmation or an error.
     pub status: Option<String>,
     /// Set when a commit needs the host to act — currently only a saved API
@@ -122,6 +227,9 @@ pub(crate) struct MenuState {
     /// root page renders it from here so a per-frame redraw doesn't repeat
     /// the env-var lookup and key-file `stat` per row.
     pub api_key_source: String,
+    /// Saved machines for the `/session` selector, read from
+    /// `~/.sc/peers.json` at open/refresh.
+    pub peers: Vec<PeerEntry>,
 }
 
 impl MenuState {
@@ -135,9 +243,11 @@ impl MenuState {
             settings: Settings::load(project_dir),
             editing: None,
             editing_api_key: false,
+            editing_connect: false,
             status: None,
             pending_outcome: None,
             api_key_source: String::new(),
+            peers: load_peers(),
         };
         menu.resolve_api_key_source();
         menu
@@ -191,6 +301,14 @@ impl MenuState {
                 rows
             }
             MenuPage::Settings => (0..EDITABLE.len()).map(Row::Field).collect(),
+            MenuPage::Models(list) => list.iter().cloned().map(Row::Model).collect(),
+            MenuPage::Session => {
+                let mut rows = vec![Row::Share];
+                rows.extend((0..self.peers.len()).map(Row::Peer));
+                rows.push(Row::AddPeer);
+                rows.push(Row::ConnectTo);
+                rows
+            }
         }
     }
 
@@ -235,6 +353,14 @@ impl MenuState {
                 self.goto(MenuPage::Projects);
                 true
             }
+            MenuPage::Models(_) => {
+                self.goto(MenuPage::Root);
+                true
+            }
+            MenuPage::Session => {
+                self.goto(MenuPage::Root);
+                true
+            }
         }
     }
 
@@ -242,6 +368,7 @@ impl MenuState {
     pub fn refresh(&mut self, sessions_dir: &Path, project_dir: &Path) {
         self.projects = group_projects(rc_session::list(sessions_dir));
         self.settings = Settings::load(project_dir);
+        self.peers = load_peers();
         self.resolve_api_key_source();
         let n = self.rows().len();
         self.selected = self.selected.min(n.saturating_sub(1));
@@ -323,6 +450,14 @@ impl MenuState {
     pub fn commit(&mut self, value: &str, project_dir: &Path) {
         if self.editing_api_key {
             self.commit_api_key(value, project_dir);
+            return;
+        }
+        if matches!(self.page, MenuPage::Session) {
+            if self.editing_connect {
+                self.commit_connect(value);
+            } else {
+                self.commit_peer(value);
+            }
             return;
         }
         let Some(field) = self.current_field() else {
@@ -445,6 +580,87 @@ impl MenuState {
             }
             Err(e) => self.status = Some(e),
         }
+    }
+
+    /// Open the editor for a new `/session` machine. Accepts
+    /// `name address[#token]`, or just `address` (the name defaults to it).
+    pub fn begin_add_peer(&mut self) {
+        self.editing = Some(String::new());
+        self.editing_api_key = false;
+        self.status =
+            Some("name address  (e.g. laptop 100.64.0.5:8790) — ↵ save · Esc cancel".into());
+    }
+
+    /// Commit a typed machine to `~/.sc/peers.json`, replacing one of the same
+    /// name. Sets [`Self::status`] either way.
+    fn commit_peer(&mut self, value: &str) {
+        if value.trim().is_empty() {
+            self.editing = None;
+            self.status = Some("unchanged".into());
+            return;
+        }
+        let Some(entry) = parse_peer_entry(value) else {
+            self.status = Some("need an address like 100.x.y.z:8790".into());
+            return;
+        };
+        match self.peers.iter_mut().find(|p| p.name == entry.name) {
+            Some(existing) => existing.target = entry.target,
+            None => self.peers.push(entry),
+        }
+        self.status = Some(match save_peers(&self.peers) {
+            Ok(()) => "machine saved".to_string(),
+            Err(e) => format!("could not save machines: {e}"),
+        });
+        self.editing = None;
+    }
+
+    /// Open the editor for connecting straight to an address. On commit the
+    /// machine is remembered and the session connects without a separate step.
+    pub fn begin_connect_input(&mut self) {
+        self.editing = Some(String::new());
+        self.editing_api_key = false;
+        self.editing_connect = true;
+        self.status = Some(
+            "address to connect  (e.g. 100.64.0.5:8790#token) — ↵ connect · Esc cancel".into(),
+        );
+    }
+
+    /// Commit and connect: remember the machine, then ask the host to join it.
+    fn commit_connect(&mut self, value: &str) {
+        self.editing = None;
+        self.editing_connect = false;
+        if value.trim().is_empty() {
+            self.status = Some("unchanged".into());
+            return;
+        }
+        let Some(entry) = parse_peer_entry(value) else {
+            self.status = Some("need an address like 100.x.y.z:8790".into());
+            return;
+        };
+        match self.peers.iter_mut().find(|p| p.name == entry.name) {
+            Some(existing) => existing.target = entry.target.clone(),
+            None => self.peers.push(entry.clone()),
+        }
+        let _ = save_peers(&self.peers);
+        let (addr, token) = entry.connect_parts();
+        self.pending_outcome = Some(Outcome::Connect { addr, token });
+    }
+
+    /// Remove the selected saved machine (`d` on the `/session` page).
+    pub fn remove_current_peer(&mut self) {
+        let Some(Row::Peer(i)) = self.current_row() else {
+            return;
+        };
+        if i >= self.peers.len() {
+            return;
+        }
+        let removed = self.peers.remove(i);
+        let n = self.rows().len();
+        self.selected = self.selected.min(n.saturating_sub(1));
+        self.status = Some(match save_peers(&self.peers) {
+            Ok(()) => format!("removed {}", removed.name),
+            Err(e) => format!("could not save machines: {e}"),
+        });
     }
 }
 
@@ -806,11 +1022,67 @@ mod tests {
             settings: Settings::load(Path::new("/nonexistent-project-dir")),
             editing: None,
             editing_api_key: false,
+            editing_connect: false,
             status: None,
             pending_outcome: None,
             api_key_source: String::new(),
+            peers: Vec::new(),
         };
         m.resolve_api_key_source();
         m
+    }
+
+    #[test]
+    fn session_page_lists_share_peers_and_add() {
+        let mut m = state_with(vec![]);
+        m.peers = vec![
+            PeerEntry {
+                name: "laptop".into(),
+                target: "100.64.0.5:8790".into(),
+            },
+            PeerEntry {
+                name: "desktop".into(),
+                target: "100.64.0.9:8790#tok".into(),
+            },
+        ];
+        m.goto(MenuPage::Session);
+        let rows = m.rows();
+        assert_eq!(rows.len(), 5, "share + two peers + add + connect: {rows:?}");
+        assert!(matches!(rows[0], Row::Share));
+        assert!(matches!(rows[1], Row::Peer(0)));
+        assert!(matches!(rows[2], Row::Peer(1)));
+        assert!(matches!(rows[3], Row::AddPeer));
+        assert!(matches!(rows[4], Row::ConnectTo));
+    }
+
+    #[test]
+    fn connect_input_sets_the_connect_flag() {
+        let mut m = state_with(vec![]);
+        m.goto(MenuPage::Session);
+        m.begin_connect_input();
+        assert!(m.editing_connect, "connect editor is flagged as a connect");
+        assert_eq!(m.editing.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn parse_peer_entry_accepts_name_addr_and_bare_addr() {
+        let p = parse_peer_entry("laptop 100.64.0.5:8790").unwrap();
+        assert_eq!(p.name, "laptop");
+        assert_eq!(p.target, "100.64.0.5:8790");
+
+        // A bare address uses itself as the name.
+        let p = parse_peer_entry("100.64.0.5:8790").unwrap();
+        assert_eq!(p.name, "100.64.0.5:8790");
+        assert_eq!(p.target, "100.64.0.5:8790");
+
+        // `addr#token` keeps the token out of the display address.
+        let p = parse_peer_entry("desk 100.64.0.9:8790#s3cret").unwrap();
+        assert_eq!(p.addr(), "100.64.0.9:8790");
+        assert_eq!(
+            p.connect_parts(),
+            ("100.64.0.9:8790".to_string(), Some("s3cret".to_string()))
+        );
+
+        assert!(parse_peer_entry("   ").is_none());
     }
 }

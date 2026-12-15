@@ -2,15 +2,20 @@
 //! The runtime never exposes core handles to the host; these are the only
 //! ways the host affects the loop.
 
-use rc_core::{AgentMode, AskResponse};
+use rc_core::{AgentMode, AskResponse, Author};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UserAction {
     /// Submit a user prompt; the driver runs one turn.
     Submit(String),
     /// Queue a user prompt behind the in-flight turn. If the turn finishes or
     /// is cancelled, the queued prompt starts automatically.
     Queue(String),
+    /// A prompt submitted by a remote peer in a shared (collaborative) session.
+    /// Behaves exactly like [`UserAction::Submit`], but carries its author so the
+    /// persisted `Turn::User` is attributed. Injected by the collab host.
+    RemoteSubmit { prompt: String, author: Author },
     /// Cancel the in-flight turn, including its model/tool cancellation budget,
     /// and deny any pending permission prompt so the turn can terminate.
     Cancel,

@@ -628,7 +628,7 @@ a showstopper for the thesis. Measure first.
 
 ### Crate Dependency Graph
 
-15 crates with strict dependency direction (lower crates depend on nothing above):
+16 crates with strict dependency direction (lower crates depend on nothing above):
 
 Arrows point from a crate to what it depends on. Five leaves depend on nothing
 inside the workspace, and everything converges on `rc-cli`.
@@ -665,6 +665,7 @@ Read as a table:
 | `rc-tools` | `rc-core`, `rc-perm`, `rc-sandbox` | `Read`, `ReadMany`, `Write`, `Append`, `Edit`, `Glob`, `Grep`, `GrepMany`, `List`, `Bash` |
 | `rc-session` | `rc-core` | JSONL persistence, resume, `/rewind` |
 | `rc-rt` | `rc-core`, `rc-session` | Bounded/coalesced event transport, action ownership, async persistence |
+| `rc-collab` | `rc-core`, `rc-rt`, `rc-session` | Shared-session transport: host serves the event stream; a joiner drives the TUI against a `RemoteRuntime` |
 | `rc-tui` | `rc-rt`, `rc-core`, `rc-session`, `rc-config` | The ratatui frontend |
 | `rc-cli` | all of the above | Entry point, wiring, `doctor` |
 

@@ -5,6 +5,27 @@ All notable changes to Subconscious Code are documented here. This project uses
 
 ## [Unreleased]
 
+### Added
+
+- Collaborative sessions (view + prompt): `marathon collab host` serves a live
+  session over the tailnet and `marathon collab join <host:port>` attaches a
+  client that streams the transcript and can submit prompts without running an
+  agent. Remote prompts are attributed to the submitting node. A non-loopback
+  bind requires `SC_COLLAB_TOKEN`. Only the conversation is shared; the working
+  tree and offline failover are out of scope.
+- `/session` in the TUI opens an interactive share/connect selector: pick
+  **Share this session**, connect to a saved machine, or **Add a machine** to
+  save `name address[#token]` to `~/.sc/peers.json` (press `a` to add, `d` to
+  remove). `/session share [addr]` and `/session connect <addr[#token]>` remain
+  as direct, scriptable forms.
+- `rc-collab` failover primitives: a leader lease with term/epoch, append-only
+  log reconciliation, and a `PeerLink` driver that promotes a follower on link
+  loss — groundwork for offline failover (not yet wired into the CLI).
+- `/model <name>` now switches the active model (persisted to
+  `~/.sc/settings.json` and rebuilt in place, conversation preserved); bare
+  `/model` opens a selector of the models the provider advertises via
+  `GET /models` (falling back to the saved roster).
+
 ## [0.1.6] - 2026-09-09
 
 ### Changed

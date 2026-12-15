@@ -76,7 +76,10 @@ pub(crate) fn slash_palette() -> &'static [(&'static str, &'static str)] {
         ("/usage", "Show token usage (alias of /cost)"),
         ("/menu", "Open the menu: projects, sessions, and settings"),
         ("/status", "Show session status (model, mode, cwd, busy)"),
-        ("/model", "Show the active model"),
+        (
+            "/model",
+            "Pick the active model, or /model <name> to switch",
+        ),
         ("/mode", "Cycle the permission mode"),
         (
             "/permissions",
@@ -90,6 +93,10 @@ pub(crate) fn slash_palette() -> &'static [(&'static str, &'static str)] {
         ("/quit", "Quit the session"),
         ("/resume", "Resume a previous conversation"),
         ("/login", "Open the API-key editor and reload on save"),
+        (
+            "/session",
+            "Share this session, or connect to another machine",
+        ),
         // Integrations / capabilities.
         (
             "/memory",

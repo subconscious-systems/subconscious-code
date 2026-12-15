@@ -34,7 +34,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use rc_rt::Runtime;
+use rc_rt::RuntimeApi;
 
 pub use menu::Outcome;
 
@@ -107,14 +107,24 @@ fn install_panic_hook() {
 /// different session means a different cwd, tool set, and permission roots,
 /// all constructed above this crate — so the caller is expected to rebuild
 /// against the returned target and call `run` again.
-pub fn run(
-    runtime: Runtime,
-    model_name: String,
-    cwd: PathBuf,
-    initial_mode: rc_core::AgentMode,
-    history: Vec<rc_core::Turn>,
-    mouse: bool,
-) -> anyhow::Result<Option<Outcome>> {
+/// Everything the host resolves before entering the TUI: the active model, the
+/// session facts, the replay history, and the provider's advertised models for
+/// the `/model` selector.
+pub struct SessionInit {
+    pub model_name: String,
+    pub cwd: PathBuf,
+    pub initial_mode: rc_core::AgentMode,
+    pub history: Vec<rc_core::Turn>,
+    pub mouse: bool,
+    pub available_models: Vec<String>,
+    /// Collaboration status to show from the first frame. Used for the share
+    /// handle (so the host sees the join address in the TUI, not after exit)
+    /// and the connection banner on a join. `None` for a local run.
+    pub initial_peer: Option<rc_rt::PeerStatus>,
+}
+
+pub fn run(runtime: Box<dyn RuntimeApi>, init: SessionInit) -> anyhow::Result<Option<Outcome>> {
+    let mouse = init.mouse;
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -137,14 +147,6 @@ pub fn run(
     // must stay alive until after the app loop has finished restoring the
     // terminal, and this shape keeps both the error and the success path
     // under it without handing clippy a `let_and_return`.
-    let outcome = app::run(
-        &mut terminal,
-        runtime,
-        model_name,
-        cwd,
-        initial_mode,
-        history,
-        mouse,
-    )?;
+    let outcome = app::run(&mut terminal, runtime, init)?;
     Ok(outcome)
 }

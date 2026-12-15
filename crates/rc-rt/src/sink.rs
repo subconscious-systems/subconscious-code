@@ -8,6 +8,7 @@ use rc_session::SessionStore;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use crate::event::{AgentEvent, EventSender};
 
@@ -159,6 +160,25 @@ impl EventSink for RuntimeSink {
     }
 
     fn on_turn(&self, turn: &Turn) {
+        // Echo the accepted prompt exactly once, so the local host and every
+        // remote viewer render it (with authorship) from the same event rather
+        // than optimistically at the submit site.
+        if let Turn::User {
+            content,
+            ts,
+            author,
+        } = turn
+        {
+            let ts_ms = ts
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.events.send(AgentEvent::UserPrompt {
+                content: content.clone(),
+                ts_ms,
+                author: author.clone(),
+            });
+        }
         if let Some(store) = &self.store {
             store.append(turn);
         }
@@ -203,7 +223,27 @@ mod tests {
         Turn::User {
             content: format!("<{label}>").into(),
             ts: UNIX_EPOCH,
+            author: None,
         }
+    }
+
+    #[test]
+    fn on_turn_emits_user_prompt_with_author() {
+        let (events, receiver) = crate::event::channel();
+        let sink = RuntimeSink::new(events, None);
+        let turn = Turn::User {
+            content: "hi".into(),
+            ts: UNIX_EPOCH,
+            author: Some(rc_core::Author {
+                node: "n".into(),
+                label: None,
+            }),
+        };
+        sink.on_turn(&turn);
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(AgentEvent::UserPrompt { author: Some(a), .. }) if a.node == "n"
+        ));
     }
 
     #[test]

@@ -121,11 +121,12 @@ pub struct Settings {
     pub dlr_ingress_token_env: String,
     /// Extra repair symbols requested during a RESYNC/MISSING exchange.
     pub dlr_repair_margin_pct: u32,
-    /// Whether the TUI grabs the mouse. Off by default (codex #50370, #50466,
-    /// opencode #50242): capture breaks native terminal selection and tmux
-    /// copy mode, so it must be opt-in — `ui.mouse = true` in settings or
-    /// `SC_MOUSE=1`. The terminal's own wheel scrollback covers conversation
-    /// history without capture, and Ctrl+O still toggles capture live.
+    /// Whether the TUI grabs the mouse. On by default so the wheel scrolls the
+    /// transcript: `sc` runs in the terminal's alternate screen, which has no
+    /// scrollback, so without capture the wheel does nothing. The cost is that
+    /// capture breaks native text selection and tmux copy mode, so it can be
+    /// turned off with `ui.mouse = false` or `SC_MOUSE=0`; Ctrl+O toggles it
+    /// live.
     pub mouse: bool,
 }
 
@@ -334,12 +335,13 @@ impl Settings {
         let mut dlr_url = DEFAULT_DLR_URL.to_string();
         let mut dlr_ingress_token_env = "SC_DLR_INGRESS_TOKEN".to_string();
         let mut dlr_repair_margin_pct = 5u32;
-        // Mouse capture is opt-in (codex #50370/#50466, opencode #50242):
-        // enabled only by an explicit `ui.mouse = true` layer or `SC_MOUSE=1`.
-        // The terminal's own scrollback handles the wheel natively, and mouse
-        // capture has a real cost: it breaks native text selection and tmux
-        // copy mode. Ctrl+O still toggles capture live in the TUI.
-        let mut mouse = false;
+        // Mouse capture is on by default so the wheel scrolls the transcript:
+        // `sc` renders in the alternate screen, which has no terminal
+        // scrollback, so without capture the wheel does nothing. Capture has a
+        // real cost — it breaks native text selection and tmux copy mode — so
+        // it can be disabled with `ui.mouse = false` or `SC_MOUSE=0`. Ctrl+O
+        // still toggles capture live in the TUI.
+        let mut mouse = true;
 
         // Later layers override earlier ones. User before project so a
         // committed project file beats a user global — matches §10.1 (project
@@ -955,14 +957,14 @@ mod tests {
         );
     }
 
-    /// Mouse capture is opt-in (codex #50370/#50466, opencode #50242): off
-    /// unless `SC_MOUSE=1` or a `ui.mouse = true` settings layer says
-    /// otherwise. The env-var override path itself is exercised by the
-    /// SC_MOUSE probe test elsewhere in this suite.
+    /// Mouse capture is on by default so the wheel scrolls the transcript (the
+    /// alternate screen has no scrollback). It can be disabled with
+    /// `SC_MOUSE=0` or a `ui.mouse = false` layer; the env-var override path
+    /// itself is exercised by the SC_MOUSE probe test elsewhere in this suite.
     #[test]
-    fn mouse_capture_is_off_by_default() {
+    fn mouse_capture_is_on_by_default() {
         let s = Settings::load(Path::new("/nonexistent-project-dir"));
-        assert!(!s.mouse, "capture must be opt-in, not the default");
+        assert!(s.mouse, "capture is the default so the wheel scrolls");
     }
 
     /// With the env var unset, the resolver is exactly the saved key — the

@@ -22,6 +22,7 @@
 //! without racing a tool.
 
 mod action;
+mod api;
 mod driver;
 mod event;
 mod prompter;
@@ -30,6 +31,7 @@ mod runtime;
 mod sink;
 
 pub use action::UserAction;
-pub use event::AgentEvent;
+pub use api::RuntimeApi;
+pub use event::{AgentEvent, PeerStatus};
 pub use rc_session::SessionStore;
 pub use runtime::{EventStream, Runtime, RuntimeControl};

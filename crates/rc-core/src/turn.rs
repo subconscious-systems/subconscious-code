@@ -115,6 +115,25 @@ pub struct PartialToolCall {
     pub truncated: bool,
 }
 
+/// Who submitted a prompt in a shared (collaborative) session. Absent for
+/// ordinary single-user sessions, so existing JSONL is unchanged and replays
+/// identically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Author {
+    /// Stable node identity — e.g. a Tailscale hostname or configured node id.
+    pub node: String,
+    /// Optional human-readable label for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Author {
+    /// A display string for the transcript, preferring the label.
+    pub fn display(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.node)
+    }
+}
+
 /// A conversation turn (§4.1). `Turn` is the source of truth; the wire form is
 /// a fresh [`crate::project::project`] projection per request, never stored.
 /// Serialized to JSONL for session persistence (M5) via the `type` tag.
@@ -125,6 +144,10 @@ pub enum Turn {
         content: Arc<str>,
         #[serde(with = "epoch_millis", default = "epoch_millis::zero")]
         ts: SystemTime,
+        /// Which participant submitted this prompt. `None` for local
+        /// single-user sessions; `Some` once a session is shared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<Author>,
     },
     Assistant {
         text: Arc<str>,
@@ -437,6 +460,7 @@ mod tests {
             Turn::User {
                 content: "hello".into(),
                 ts: UNIX_EPOCH + Duration::from_secs(1000),
+                author: None,
             },
             Turn::Assistant {
                 text: "hi".into(),

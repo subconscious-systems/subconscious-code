@@ -179,6 +179,33 @@ async fn wait_for(rx: &mut EventStream, pred: impl Fn(&AgentEvent) -> bool) -> A
 // ---- tests ----------------------------------------------------------------
 
 #[tokio::test]
+async fn user_prompt_is_broadcast_to_every_subscriber() {
+    let model = Arc::new(MockModel::new(vec![resp_stop("ok")])) as Arc<dyn Model>;
+    let tools = Arc::new(ToolRegistry::new(Vec::new()));
+    let rt = Runtime::new(
+        agent(
+            model,
+            tools,
+            Arc::new(AllowAllChecker) as Arc<dyn PermissionChecker>,
+        ),
+        session(),
+        None,
+    );
+    let mut a = rt.subscribe();
+    let mut b = rt.subscribe();
+    rt.action(UserAction::Submit("hello".into()));
+    let ga = drain_until(&mut a, |e| matches!(e, AgentEvent::Idle)).await;
+    let gb = drain_until(&mut b, |e| matches!(e, AgentEvent::Idle)).await;
+    for got in [&ga, &gb] {
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, AgentEvent::UserPrompt { .. })),
+            "each subscriber must see the prompt echo: {got:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn turn_emits_tool_and_outcome_events() {
     let tools = Arc::new(ToolRegistry::new(vec![Arc::new(Echo) as Arc<dyn Tool>]));
     let model = Arc::new(MockModel::new(vec![
@@ -809,6 +836,7 @@ async fn compact_persists_a_summary_and_moves_the_projection_boundary() {
     session.messages.push(Turn::User {
         content: "old request with bulky context".into(),
         ts: std::time::SystemTime::now(),
+        author: None,
     });
     session.messages.push(Turn::Assistant {
         text: "important result to retain".into(),
@@ -934,6 +962,7 @@ mod compact_growth {
         s.messages.push(Turn::User {
             content: "analyze this".into(),
             ts: std::time::SystemTime::now(),
+            author: None,
         });
         s.messages.push(Turn::ToolResult {
             call_id: "old-tool".into(),
